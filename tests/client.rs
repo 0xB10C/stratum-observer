@@ -90,7 +90,7 @@ async fn a_job_from_the_pool_becomes_a_job_update() {
 #[async_std::test]
 async fn the_client_configures_subscribes_and_authorizes() {
     let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
-    // Hold on to the jobs, so the client has somewhere to send them.
+    // Hold on to the jobs: a client nobody listens to gives up.
     let _jobs = run_client(pool("Fake Pool", &server.address, Some(15)));
 
     let configure = next_request(&server).await;
@@ -131,6 +131,21 @@ async fn a_pool_that_ignores_the_configure_still_gets_a_job_through() {
     let job = next_job(&jobs).await;
     assert_eq!(job.job.job_id, fake_pool::JOB_ID);
     assert_eq!(encode_hex(job.extranonce1.as_ref()), fake_pool::EXTRANONCE1);
+}
+
+/// The jobs are the whole point of a connection, so a client whose jobs go
+/// nowhere stops and lets the caller decide what to do.
+#[async_std::test]
+async fn the_client_stops_when_nobody_listens_for_its_jobs() {
+    let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
+    // No max lifetime: only the jobs going nowhere can end this run.
+    let pool = pool("Fake Pool", &server.address, None);
+    let (job_sender, jobs) = unbounded::<JobUpdate<'static>>();
+    drop(jobs);
+
+    timeout(SOON, Client::run(&pool, job_sender))
+        .await
+        .expect("the client should stop once there is nobody to send jobs to");
 }
 
 #[async_std::test]
