@@ -7,6 +7,7 @@
 
 mod common;
 
+use async_std::future::timeout;
 use async_std::task;
 use common::*;
 use diesel::prelude::*;
@@ -109,6 +110,48 @@ fn assert_row_matches_job(row: &StoredJobUpdate, job: &JobUpdate<'_>) {
     assert_eq!(row.coinbase_output_count, expected.coinbase_output_count);
     assert_eq!(row.coinbase_tag, expected.coinbase_tag);
     assert_eq!(row.coinbase_height, expected.coinbase_height);
+}
+
+/// A database that cannot be reached is tried again and again, as it may come
+/// back. Once nobody sends jobs anymore and none are left, there is nothing to
+/// wait for and the writer stops.
+#[async_std::test]
+async fn test_an_unreachable_database_is_retried() {
+    // Port 1 is not open, so the writer cannot reach a database at all. No
+    // test database is needed for this.
+    let db_url = "postgres://127.0.0.1:1/nothing".to_string();
+
+    let (sender, receiver) = async_channel::unbounded();
+    sender
+        .send(real_block_job(&unique_name("pool")))
+        .await
+        .unwrap();
+
+    // The writer runs on a thread of its own and says so when it returns. A
+    // writer that tries again and again without ever waiting keeps only that
+    // thread busy, so this test can still give up on it. A writer that panics
+    // drops the sender of `stopped` without sending, which fails the test,
+    // too.
+    let (stopped_sender, stopped) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        task::block_on(db_writer_task(receiver, &db_url, RETRY_DELAY));
+        let _ = stopped_sender.send_blocking(());
+    });
+
+    // Long enough for several attempts.
+    task::sleep(Duration::from_millis(300)).await;
+    match stopped.try_recv() {
+        Err(async_channel::TryRecvError::Empty) => (),
+        Ok(()) => panic!("the writer should keep trying the database while jobs may still come"),
+        Err(async_channel::TryRecvError::Closed) => panic!("the writer should not panic"),
+    }
+
+    // Nobody sends jobs anymore, for example because the main task stopped.
+    drop(sender);
+    timeout(WAIT, stopped.recv())
+        .await
+        .expect("the writer should stop once nobody sends jobs anymore")
+        .expect("the writer should not panic");
 }
 
 #[async_std::test]
