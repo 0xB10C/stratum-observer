@@ -162,6 +162,30 @@ async fn the_client_hangs_up_once_the_connection_is_too_old() {
         .expect("the channel should still be open");
 }
 
+/// Once the client has stopped, nothing of it keeps running. The jobs channel
+/// closes as soon as the last task holding the client has ended, so it tells
+/// us whether one of them is still around.
+#[async_std::test]
+async fn nothing_of_the_client_keeps_running_once_it_has_stopped() {
+    let server = FakePool::start(Behaviour::CloseImmediately).await;
+    // No max lifetime: a task that keeps going would only end with it, which
+    // takes minutes.
+    let pool = pool("Rude Pool", &server.address, None);
+    let (job_sender, jobs) = unbounded();
+
+    timeout(Duration::from_secs(5), Client::run(&pool, job_sender))
+        .await
+        .expect("the client should notice that the pool closed the connection");
+
+    assert!(
+        timeout(SOON, jobs.recv())
+            .await
+            .expect("the jobs channel should close before the timeout")
+            .is_err(),
+        "no job should arrive from a pool that closed the connection"
+    );
+}
+
 /// How a client run against a port that refuses the first connection ended.
 #[derive(Debug, PartialEq, Eq)]
 enum Retry {
