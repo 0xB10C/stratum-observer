@@ -146,6 +146,32 @@ async fn the_client_gives_up_when_the_pool_closes_the_connection() {
         .expect("the client should notice that the pool closed the connection");
 }
 
+/// A pool that hangs up on a connection it has been serving. Nothing more is
+/// sent on it afterwards, so only the closed connection itself can tell the
+/// client to stop.
+///
+/// This test passes with the old reader, too: the moment in which another task
+/// holds the client is too short to hit here. The unit test
+/// `the_client_is_shut_down_even_while_it_is_busy` is the one that guards the
+/// fix; this one shows the whole client stopping on a closed connection.
+#[async_std::test]
+async fn the_client_gives_up_when_the_pool_hangs_up_on_a_working_connection() {
+    let server = FakePool::start(Behaviour::CloseAfterHandshake).await;
+    // No max lifetime and no job timeout to fall back on: waiting for either
+    // would take minutes.
+    let pool = pool("Fickle Pool", &server.address, None);
+    let (job_sender, jobs) = unbounded();
+
+    let run = task::spawn(async move { Client::run(&pool, job_sender).await });
+    // The job the pool sent before hanging up still gets through.
+    let job = next_job(&jobs).await;
+    assert_eq!(job.job.job_id, fake_pool::JOB_ID);
+
+    timeout(Duration::from_secs(5), run)
+        .await
+        .expect("the client should notice that the pool hung up");
+}
+
 #[async_std::test]
 async fn the_client_hangs_up_once_the_connection_is_too_old() {
     let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
