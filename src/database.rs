@@ -18,7 +18,7 @@ pub const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(3);
 /// After this many failed attempts to reach the database, the jobs waiting in
 /// the channel are thrown away. The database has been gone for a while by
 /// then and the channel would otherwise grow without bounds.
-const DISCARD_BACKLOG_AFTER_ATTEMPTS: u32 = 5;
+pub const DISCARD_BACKLOG_AFTER_ATTEMPTS: u32 = 5;
 
 /// Tells whether the error means the connection to the database is gone. A new
 /// connection can fix that, while all other errors are about the row itself.
