@@ -348,6 +348,23 @@ async fn test_a_leaving_client_does_not_stop_the_others() {
     );
 }
 
+/// An address that is already taken is the usual reason the server cannot
+/// start - another copy of the tool is running, for example. The task says so
+/// instead of looking like a server that is up.
+#[async_std::test]
+async fn test_an_address_in_use_is_reported() {
+    let taken = TcpListener::bind("127.0.0.1:0").expect("binding a free port should work");
+    let addr = taken.local_addr().expect("the port that was picked");
+    let (_sender, receiver) = async_channel::unbounded();
+
+    let error = timeout(WAIT, websocket_sender_task(receiver, &addr.to_string()))
+        .await
+        .expect("an address that is in use should be reported right away")
+        .expect_err("the address is taken, so the server cannot start");
+
+    assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+}
+
 /// On an address it can use, the task serves the jobs: a client connecting
 /// there gets them.
 #[async_std::test]
@@ -361,8 +378,11 @@ async fn test_the_server_listens_on_the_address_it_is_given() {
     let pool = unique_name("pool");
     let (sender, receiver) = async_channel::unbounded();
     sender.send(real_block_job(&pool)).await.unwrap();
-    let mut server =
-        task::spawn(async move { websocket_sender_task(receiver, &addr.to_string()).await });
+    let mut server = task::spawn(async move {
+        websocket_sender_task(receiver, &addr.to_string())
+            .await
+            .expect("a free address should work")
+    });
 
     // Binding happens in the task, so the address takes a moment to answer.
     let start = std::time::Instant::now();
