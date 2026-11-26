@@ -111,6 +111,20 @@ impl TestClient {
     }
 }
 
+/// Waits until the server has read every job out of the channel. A server
+/// that stopped reading them holds them up instead.
+async fn assert_jobs_drain(sender: &async_channel::Sender<JobUpdate<'static>>) {
+    let start = Instant::now();
+    while !sender.is_empty() {
+        assert!(
+            start.elapsed() < WAIT,
+            "the server should keep reading the jobs, {} of them are still waiting",
+            sender.len()
+        );
+        task::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Starts the websocket task on a port the operating system picks and returns
 /// the address it listens on together with the channel jobs go into.
 fn start_server() -> (SocketAddr, async_channel::Sender<JobUpdate<'static>>) {
@@ -539,4 +553,45 @@ async fn test_a_client_is_told_that_the_server_is_done() {
         "closed",
         "the server should close the websocket instead of letting the connection go"
     );
+}
+
+/// Connections that only take up a TCP socket and never say anything used to
+/// bring the whole server to a halt: opening the websocket on them blocked a
+/// thread the async tasks run on, and there are only so many of those.
+#[async_std::test]
+async fn test_quiet_connections_do_not_starve_the_server() {
+    let (addr, sender) = start_server();
+    let pool = unique_name("pool");
+
+    // More quiet connections than there are threads to run the async tasks
+    // on, so that a server that waits for them on those threads has none
+    // left.
+    let quiet_connections = (2 * std::thread::available_parallelism()
+        .map(|threads| threads.get())
+        .unwrap_or(4))
+    .max(8);
+    let quiet: Vec<TcpStream> = (0..quiet_connections)
+        .map(|_| TcpStream::connect(addr).expect("connecting should work"))
+        .collect();
+    // Give the server the time to take all of them on.
+    task::sleep(Duration::from_millis(500)).await;
+
+    // The server still reads the jobs coming in ...
+    sender.send(real_block_job(&pool)).await.unwrap();
+    assert_jobs_drain(&sender).await;
+
+    // ... and a real client still gets them.
+    let snapshot = wait_until_known(addr, &pool).await;
+    assert!(
+        snapshot
+            .iter()
+            .any(|job| job["pool_name"] == Value::from(pool.as_str())),
+        "a client should still get the job of '{}', got {:?}",
+        pool,
+        snapshot
+    );
+
+    for connection in quiet {
+        let _ = connection.shutdown(std::net::Shutdown::Both);
+    }
 }
