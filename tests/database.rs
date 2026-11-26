@@ -205,6 +205,55 @@ async fn test_jobs_are_written_to_the_database() {
     );
 }
 
+/// The log lines the tasks in this test binary wrote, so a test can check what
+/// an operator would see. All tests write into the same list, and the writers
+/// of several tests may well write the same line, so every line comes with the
+/// task that wrote it and a test only looks at the lines of its own writer.
+static LOG_LINES: std::sync::Mutex<Vec<(Option<task::TaskId>, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+struct CollectingLogger;
+
+impl log::Log for CollectingLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Error
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            // The writer logs from its own task, so the task that is running
+            // right now is the one the line is about.
+            let writer = task::try_current().map(|task| task.id());
+            LOG_LINES
+                .lock()
+                .expect("the log lines should not be poisoned")
+                .push((writer, record.args().to_string()));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// Starts collecting the log lines, unless that already happened.
+fn collect_log_lines() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        log::set_boxed_logger(Box::new(CollectingLogger)).expect("nothing else should log here");
+        log::set_max_level(log::LevelFilter::Error);
+    });
+}
+
+/// The collected log lines of the given writer that hold the given text.
+fn log_lines_with(writer: task::TaskId, text: &str) -> Vec<String> {
+    LOG_LINES
+        .lock()
+        .expect("the log lines should not be poisoned")
+        .iter()
+        .filter(|(task, line)| *task == Some(writer) && line.contains(text))
+        .map(|(_, line)| line.clone())
+        .collect()
+}
+
 /// The advisory lock the tests take while they change the table they share.
 /// Any number does, as long as every test here picks the same one; these
 /// bytes spell out "TESTDDL".
@@ -268,6 +317,7 @@ async fn test_a_refused_job_does_not_drop_the_queued_jobs() {
         Some(url) => url,
         None => return,
     };
+    collect_log_lines();
     let mut conn = connect(&db_url);
     let pool = unique_name("pool");
     let refused_pool = format!("{}-refused", pool);
@@ -280,7 +330,9 @@ async fn test_a_refused_job_does_not_drop_the_queued_jobs() {
     sender.send(real_block_job(&refused_pool)).await.unwrap();
     sender.send(real_block_job(&pool)).await.unwrap();
     let url = db_url.clone();
-    task::spawn(async move { db_writer_task(receiver, &url, RETRY_DELAY).await });
+    let writer = task::spawn(async move { db_writer_task(receiver, &url, RETRY_DELAY).await })
+        .task()
+        .id();
 
     let rows = wait_for_rows(&mut conn, &pool, 2).await;
     assert_eq!(
@@ -291,6 +343,21 @@ async fn test_a_refused_job_does_not_drop_the_queued_jobs() {
     assert!(
         rows_of_pool(&mut conn, &refused_pool).is_empty(),
         "the refused job should not be in the database"
+    );
+
+    // The log says which job was dropped and how many jobs have been dropped
+    // since the writer started, so the loss is more than one line in a flood.
+    let dropped = log_lines_with(writer, &refused_pool);
+    assert_eq!(
+        dropped.len(),
+        1,
+        "the dropped job should be in the log once: {:?}",
+        dropped
+    );
+    assert!(
+        dropped[0].contains("(jobs dropped so far: 1)"),
+        "the log should count the dropped jobs: {}",
+        dropped[0]
     );
 
     constraint.remove(&mut conn);

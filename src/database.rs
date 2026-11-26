@@ -75,6 +75,10 @@ pub async fn db_writer_task(
     // went through just before the connection broke is written again, and
     // nothing in the table tells the two rows apart.
     let mut in_flight: Option<NewJobUpdate> = None;
+    // How many jobs this task has lost since it started, so the loss shows up
+    // as a number an operator can read instead of only as a flood of lines.
+    let mut dropped_jobs: u64 = 0;
+    let mut thrown_away_jobs: u64 = 0;
     loop {
         if failed_attempts > 0 {
             if failed_attempts >= DISCARD_BACKLOG_AFTER_ATTEMPTS {
@@ -86,7 +90,12 @@ pub async fn db_writer_task(
                     // mean never getting to the jobs that come after it.
                     discarded_jobs += 1;
                 }
-                debug!("discarded {} jobs from the database writer channel to avoid it becoming too full..", discarded_jobs);
+                if discarded_jobs > 0 {
+                    thrown_away_jobs += u64::from(discarded_jobs);
+                    error!("The database has not taken a job for {} attempts, threw away the {} jobs waiting for it (jobs thrown away so far: {})", failed_attempts, discarded_jobs, thrown_away_jobs);
+                } else {
+                    debug!("The database has not taken a job for {} attempts, no jobs are waiting for it", failed_attempts);
+                }
             }
             task::sleep(retry_delay).await;
         }
@@ -137,10 +146,8 @@ pub async fn db_writer_task(
                 }
                 // Something is wrong with this job, so it is the only one we
                 // give up on. The jobs waiting behind it are still fine.
-                error!(
-                    "Could not insert a job into the database, dropping it: {}",
-                    e
-                );
+                dropped_jobs += 1;
+                error!("The database refused the job of pool '{}' from {}, dropping it: {} (jobs dropped so far: {})", job.pool, job.timestamp, e, dropped_jobs);
                 continue;
             }
 
