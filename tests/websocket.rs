@@ -9,8 +9,11 @@ use serde_json::Value;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 use stratum_observer::types::{JobUpdate, JobUpdateJson};
-use stratum_observer::websocket::{websocket_sender_task, websocket_sender_task_with_listener};
+use stratum_observer::websocket::{
+    websocket_sender_task, websocket_sender_task_with_listener, JOB_QUEUE_CAPACITY,
+};
 use tungstenite::stream::MaybeTlsStream;
+use tungstenite::WebSocket;
 
 /// How long a test waits for something that should happen right away.
 const WAIT: Duration = Duration::from_secs(5);
@@ -330,10 +333,9 @@ async fn test_new_client_gets_the_latest_job_of_every_pool() {
 
     // The server reads the jobs one after the other, so once the one sent
     // last is known, all of them are. Only then does the client under test
-    // connect: a client that connects while a job is still being handled can
-    // get that job twice, once among the jobs every new client gets and once
-    // as a new job. This test is about the jobs a new client gets, so it
-    // keeps clear of that.
+    // connect: a client that connects in between gets the jobs still coming
+    // in as new jobs, and may get both jobs by the first pool that way. This
+    // test is about the jobs a new client gets, so it keeps clear of that.
     wait_until_known(addr, &pool_b).await;
     let mut snapshot = job_snapshot(addr).await;
     snapshot.sort_by_key(|job| job["pool_name"].as_str().unwrap_or_default().to_string());
@@ -383,19 +385,267 @@ async fn test_a_job_sent_while_nobody_is_connected_arrives_once() {
     // The first job reaches a client that connects now only among the jobs
     // every new client gets. As nobody was connected when it came in, it was
     // not sent out as a new job, too. The server may still be busy with the
-    // second job, and a client that connects while a job is being handled can
-    // get that job twice, so only the first job is counted.
+    // second job, which then reaches the client either among the jobs every
+    // new client gets or as a new job, but never both.
     let client = TestClient::connect(addr).await;
     let messages = client.messages_until_quiet().await;
-    let first_job = messages
+    for pool in [&pool, &next] {
+        let count = messages
+            .iter()
+            .filter(|job| job["pool_name"] == Value::from(pool.as_str()))
+            .count();
+        assert_eq!(
+            count, 1,
+            "the job by '{}' should arrive once, got {:?}",
+            pool, messages
+        );
+    }
+}
+
+/// A client that connected while jobs were coming in used to get some of them
+/// twice: it was subscribed to the new jobs before it was handed the ones it
+/// missed, so a job arriving in between was among both.
+#[async_std::test]
+async fn test_a_client_connecting_while_jobs_come_in_gets_each_job_once() {
+    const JOBS: usize = 300;
+    let (addr, sender) = start_server();
+    let warmup = unique_name("warmup");
+    sender.send(real_block_job(&warmup)).await.unwrap();
+    wait_until_known(addr, &warmup).await;
+
+    // Every job is by a pool of its own, so that a job a client gets twice is
+    // easy to tell from two jobs by the same pool. The names sort by the
+    // number of the job, which is the order a new client gets the jobs the
+    // server knows in, so every client should get the jobs in the order they
+    // were sent.
+    let pools: Vec<String> = (0..JOBS)
+        .map(|i| unique_name(&format!("pool-{:03}", i)))
+        .collect();
+    let numbers: std::collections::BTreeMap<String, usize> = pools
+        .iter()
+        .enumerate()
+        .map(|(number, pool)| (pool.clone(), number))
+        .collect();
+    let feeder = {
+        let sender = sender.clone();
+        let pools = pools.clone();
+        task::spawn(async move {
+            for pool in &pools {
+                sender.send(real_block_job(pool)).await.unwrap();
+                task::sleep(Duration::from_millis(2)).await;
+            }
+        })
+    };
+    // Clients connect one after the other while the jobs come in.
+    let mut clients = Vec::new();
+    for _ in 0..20 {
+        clients.push(TestClient::connect(addr).await);
+        task::sleep(Duration::from_millis(10)).await;
+    }
+    feeder.await;
+    assert_jobs_drain(&sender).await;
+
+    // Every client gets jobs until the last one, or until the server hangs
+    // up on it.
+    let mut received = Vec::new();
+    for client in &clients {
+        let mut jobs = Vec::new();
+        let mut connected = true;
+        loop {
+            match timeout(WAIT, client.messages.recv()).await {
+                Ok(Ok(msg)) => {
+                    let job: Value =
+                        serde_json::from_str(&msg).expect("every message should be JSON");
+                    let last = job["pool_name"] == Value::from(pools[JOBS - 1].as_str());
+                    jobs.push(job);
+                    if last {
+                        break;
+                    }
+                }
+                Ok(Err(_)) => {
+                    connected = false;
+                    break;
+                }
+                Err(_) => panic!(
+                    "a client should get the last job or be hung up on, got {:?}",
+                    jobs
+                ),
+            }
+        }
+        received.push((jobs, connected));
+    }
+    // Nothing comes after the last job, not even that job a second time.
+    task::sleep(QUIET).await;
+
+    for (client, (jobs, connected)) in clients.into_iter().zip(received) {
+        let mut later = Vec::new();
+        while let Ok(msg) = client.messages.try_recv() {
+            later.push(msg);
+        }
+        assert!(
+            later.is_empty(),
+            "a client should get nothing after the last job, got {:?}",
+            later
+        );
+        // Every client gets the job that was known before any of them
+        // connected, as one of the jobs a new client gets.
+        let warmups = jobs
+            .iter()
+            .filter(|job| job["pool_name"] == Value::from(warmup.as_str()))
+            .count();
+        assert_eq!(
+            warmups, 1,
+            "a client should get the job known before it connected once"
+        );
+        // And then every job sent while they connected, from the first one
+        // on, without a gap and without one twice.
+        let got: Vec<usize> = jobs
+            .iter()
+            .filter_map(|job| numbers.get(job["pool_name"].as_str().unwrap_or_default()))
+            .copied()
+            .collect();
+        let expected: Vec<usize> = (0..got.len()).collect();
+        assert_eq!(
+            got, expected,
+            "a client should get every job once and in order"
+        );
+        // A client that falls too far behind is hung up on, which is the
+        // only reason for it to not get them all.
+        assert!(
+            got.len() == JOBS || !connected,
+            "a client that is still connected should get all {} jobs, got {}",
+            JOBS,
+            got.len()
+        );
+        client.hang_up();
+    }
+}
+
+/// Opens the websocket on a connection that is open already and collects the
+/// jobs the server sends until it goes quiet. Hands back the websocket, too.
+fn open_websocket_and_collect(
+    addr: SocketAddr,
+    stream: TcpStream,
+) -> (WebSocket<TcpStream>, Vec<Value>) {
+    // Every wait of this client is bounded, so that a server that stops
+    // answering fails a test instead of hanging it.
+    stream
+        .set_read_timeout(Some(WAIT))
+        .expect("a read timeout on the connection");
+    let (mut websocket, _) = tungstenite::client(format!("ws://{}", addr), stream)
+        .expect("opening the websocket should work");
+    websocket
+        .get_ref()
+        .set_read_timeout(Some(QUIET))
+        .expect("a read timeout on the connection");
+    let jobs = collect_jobs(&mut websocket);
+    (websocket, jobs)
+}
+
+/// Collects the jobs the server sends until it goes quiet or hangs up. A
+/// server that keeps sending something, pings for example, fails the test
+/// instead of keeping it from ever ending.
+fn collect_jobs(websocket: &mut WebSocket<TcpStream>) -> Vec<Value> {
+    let start = Instant::now();
+    let mut jobs = Vec::new();
+    while let Ok(message) = websocket.read() {
+        if let tungstenite::Message::Text(msg) = message {
+            jobs.push(serde_json::from_str(&msg).expect("every message should be JSON"));
+        }
+        assert!(start.elapsed() < WAIT, "the server should go quiet");
+    }
+    jobs
+}
+
+/// A client used to be subscribed to the new jobs as soon as the server took
+/// in its connection, but was handed the jobs the server knows only once it
+/// had opened the websocket. A job that came in between was among both.
+#[async_std::test]
+async fn test_a_job_that_comes_in_while_a_client_connects_arrives_once() {
+    let (addr, sender) = start_server();
+    let warmup = unique_name("warmup");
+    let pool = unique_name("pool");
+    sender.send(real_block_job(&warmup)).await.unwrap();
+
+    // A connection that does not open the websocket yet. The server takes in
+    // the connections one after the other, so once a client that connected
+    // later was served, this one has been taken in, too.
+    let stream = TcpStream::connect(addr).expect("connecting should work");
+    wait_until_known(addr, &warmup).await;
+
+    // A new client getting the job means the server is done with it.
+    sender.send(real_block_job(&pool)).await.unwrap();
+    wait_until_known(addr, &pool).await;
+
+    let (_, jobs) = open_websocket_and_collect(addr, stream);
+    let count = jobs
         .iter()
         .filter(|job| job["pool_name"] == Value::from(pool.as_str()))
         .count();
     assert_eq!(
-        first_job, 1,
-        "the job sent while nobody was connected should arrive once, got {:?}",
-        messages
+        count, 1,
+        "the job that came in while the client connected should arrive once, got {:?}",
+        jobs
     );
+}
+
+/// A client used to be subscribed to the new jobs as soon as the server took
+/// in its connection. The server keeps only so many new jobs for a client
+/// that has not been sent them yet, so when more came in while the client was
+/// still opening the websocket, like at a new block, the client fell behind
+/// before it was sent a single one and was hung up on.
+#[async_std::test]
+async fn test_jobs_that_come_in_while_a_client_connects_all_arrive() {
+    let (addr, sender) = start_server();
+    let warmup = unique_name("warmup");
+    sender.send(real_block_job(&warmup)).await.unwrap();
+
+    // A connection that does not open the websocket yet, taken in by the
+    // server like in the test above.
+    let stream = TcpStream::connect(addr).expect("connecting should work");
+    wait_until_known(addr, &warmup).await;
+
+    // More jobs than the server keeps for a client that falls behind, all by
+    // different pools, like when a new block was found.
+    let pools: Vec<String> = (0..JOB_QUEUE_CAPACITY + 20)
+        .map(|i| unique_name(&format!("pool-{}", i)))
+        .collect();
+    for pool in &pools {
+        sender.send(real_block_job(pool)).await.unwrap();
+    }
+    wait_until_known(addr, &pools[pools.len() - 1]).await;
+
+    let (mut websocket, jobs) = open_websocket_and_collect(addr, stream);
+    for pool in &pools {
+        let count = jobs
+            .iter()
+            .filter(|job| job["pool_name"] == Value::from(pool.as_str()))
+            .count();
+        assert_eq!(
+            count, 1,
+            "the job by '{}' should arrive once, got {:?}",
+            pool, jobs
+        );
+    }
+
+    // And the client is still served.
+    let next = unique_name("next");
+    sender.send(real_block_job(&next)).await.unwrap();
+    let start = Instant::now();
+    loop {
+        let jobs = collect_jobs(&mut websocket);
+        if jobs
+            .iter()
+            .any(|job| job["pool_name"] == Value::from(next.as_str()))
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < WAIT,
+            "the client should still be served, got {:?}",
+            jobs
+        );
+    }
 }
 
 #[async_std::test]
@@ -714,4 +964,60 @@ async fn test_quiet_connections_do_not_starve_the_server() {
     for connection in quiet {
         let _ = connection.shutdown(std::net::Shutdown::Both);
     }
+}
+
+/// Handing a job on while holding the lock would stop the server for good if
+/// it waited: with the last client going away just then, it would wait for a
+/// client to be subscribed again, but a client can only be subscribed once
+/// the lock is let go of. No job would be read anymore and no client served.
+#[async_std::test]
+async fn test_clients_coming_and_going_do_not_stop_the_server() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (addr, sender) = start_server();
+    let pool = unique_name("pool");
+    let job = real_block_job(&pool);
+    sender.send(job.clone()).await.unwrap();
+    wait_until_known(addr, &pool).await;
+
+    // Clients that open the websocket and hang up right away, over and over,
+    // so that time and again the last client goes away while a job is handed
+    // on.
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let churners: Vec<_> = (0..4)
+        .map(|_| {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    // Bounded waits, so that a server that stopped serving
+                    // fails the test instead of hanging it.
+                    let Ok(stream) = TcpStream::connect(addr) else {
+                        continue;
+                    };
+                    if stream.set_read_timeout(Some(WAIT)).is_err() {
+                        continue;
+                    }
+                    let _ = tungstenite::client(format!("ws://{}", addr), stream);
+                }
+            })
+        })
+        .collect();
+    // Jobs keep coming in all the while.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        while sender.len() < 100 {
+            sender.send(job.clone()).await.unwrap();
+        }
+        task::sleep(Duration::from_millis(1)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    for churner in churners {
+        churner.join().expect("the clients should not panic");
+    }
+
+    // The server still reads the jobs ...
+    assert_jobs_drain(&sender).await;
+    // ... and serves new clients.
+    let next = unique_name("next");
+    sender.send(real_block_job(&next)).await.unwrap();
+    wait_until_known(addr, &next).await;
 }
