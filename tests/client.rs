@@ -101,7 +101,7 @@ async fn a_new_extranonce_is_used_for_the_jobs_that_follow() {
     );
 
     for line in [
-        fake_pool::set_extranonce("aabbccddee", 2),
+        fake_pool::set_extranonce("aabbccddee", "2"),
         fake_pool::notify(),
     ] {
         server
