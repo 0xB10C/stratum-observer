@@ -40,3 +40,15 @@ jobs:
       run: cargo test --verbose
       env:
         TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/stratum_observer_test
+
+  audit:
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+    - uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-audit
+    - name: Check the dependencies for known problems
+      run: cargo audit
