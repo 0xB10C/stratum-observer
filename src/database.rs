@@ -6,6 +6,7 @@ use async_std::task;
 use diesel::pg::PgConnection;
 use diesel::prelude::*;
 use diesel::result::{DatabaseErrorKind, Error as DieselError};
+use diesel::sql_types::BigInt;
 use diesel_migrations::{embed_migrations, EmbeddedMigrations, MigrationHarness};
 use log::{debug, error, info};
 use std::time::Duration;
@@ -41,10 +42,55 @@ async fn discard_backlog<T>(receiver: &Receiver<T>) -> u32 {
     discarded
 }
 
+/// The advisory lock the migrations are run under. Every instance of this tool
+/// has to pick the same number, and everything else that takes advisory locks
+/// in the same database should not pick it by chance: these bytes spell out
+/// "STRATUM".
+pub const MIGRATION_LOCK_KEY: i64 = 0x0053_5452_4154_554d;
+
+/// How long an instance waits for another one to finish its migrations. It
+/// gives up after that, says so in the log and tries again later, the same as
+/// when it cannot reach the database, instead of waiting without a word for as
+/// long as the other one is stuck. The wait blocks the thread the writer runs
+/// on, one more reason to keep it short. It holds for every other lock the
+/// migrations wait for, too.
+pub const MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Brings the tables up to date, taking turns with other instances of this
+/// tool. Two instances that start together would otherwise run the migrations
+/// together, and creating the same table twice at the same time fails for one
+/// of them. Under the lock the one that comes second finds there is nothing
+/// left to do.
+///
+/// The lock, the migrations and the bookkeeping table diesel creates for them
+/// all happen in one transaction, and the lock is given back when it ends,
+/// whether the migrations worked or not. A connection pooler that hands out
+/// a server connection per transaction runs all of it on the same one, so no
+/// lock is left behind on a connection that somebody else gets next. Each
+/// migration still runs in a transaction of its own, which becomes a
+/// savepoint in this one.
+fn migrate(conn: &mut PgConnection) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    conn.transaction(|conn| {
+        // SET does not take parameters, so the number goes into the statement.
+        diesel::sql_query(format!(
+            "SET LOCAL lock_timeout = {}",
+            MIGRATION_LOCK_TIMEOUT.as_millis()
+        ))
+        .execute(conn)?;
+        diesel::sql_query("SELECT pg_advisory_xact_lock($1)")
+            .bind::<BigInt, _>(MIGRATION_LOCK_KEY)
+            .execute(conn)?;
+        conn.run_pending_migrations(MIGRATIONS)?;
+        Ok(())
+    })
+}
+
 /// Opens a connection to the database and brings its tables up to date. Says
-/// what went wrong to the log and hands back nothing when either of the two
-/// does not work: both mean we have no database to write to for now.
-fn connect_and_migrate(db_url: &str) -> Option<PgConnection> {
+/// what went wrong to the log and hands back nothing when the connection
+/// cannot be opened or the migrations do not work, which includes waiting too
+/// long for the lock they run under: all of that means we have no database to
+/// write to for now.
+pub fn connect_and_migrate(db_url: &str) -> Option<PgConnection> {
     let mut conn = match PgConnection::establish(db_url) {
         Ok(conn) => conn,
         Err(e) => {
@@ -52,7 +98,7 @@ fn connect_and_migrate(db_url: &str) -> Option<PgConnection> {
             return None;
         }
     };
-    match conn.run_pending_migrations(MIGRATIONS) {
+    match migrate(&mut conn) {
         Ok(_) => debug!("Ran database migrations"),
         Err(e) => {
             error!("Could not run database migrations: {}", e);
