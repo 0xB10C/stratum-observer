@@ -545,7 +545,11 @@ impl<'a> IsClient<'a> for Client<'a> {
     }
 
     fn authorize_user_name(&mut self, name: String) {
-        self.authorized.push(name)
+        // A pool can answer our authorize as often as it likes, and every
+        // answer names the user we asked for, so only remember a new name.
+        if !self.authorized.contains(&name) {
+            self.authorized.push(name)
+        }
     }
 
     fn is_authorized(&self, name: &String) -> bool {
@@ -893,6 +897,31 @@ mod tests {
             .handle_message(message(r#"{"id":7,"error":null,"result":true}"#))
             .expect("an authorize response should be handled");
         assert!(h.client.is_authorized(&"user".to_string()));
+    }
+
+    /// A pool can answer the one authorize we send as often as it likes.
+    /// Remembering every answer would let it grow the client for as long as
+    /// the connection is open.
+    #[test]
+    fn a_replayed_authorize_response_is_remembered_once() {
+        let mut h = harness();
+        h.client.status = ClientStatus::Configured;
+        h.client
+            .authorize(7, "user".to_string(), "password".to_string())
+            .expect("we can authorize once configured");
+
+        for _ in 0..1000 {
+            h.client
+                .handle_message(message(r#"{"id":7,"error":null,"result":true}"#))
+                .expect("an authorize response should be handled");
+        }
+
+        assert!(h.client.is_authorized(&"user".to_string()));
+        assert_eq!(
+            h.client.authorized,
+            vec!["user".to_string()],
+            "the user should be remembered once"
+        );
     }
 
     /// Subscribing is only allowed once the client is configured. Being asked
