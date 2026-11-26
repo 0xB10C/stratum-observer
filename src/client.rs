@@ -25,6 +25,16 @@ use sv1_api::{
 const USER_AGENT: &str = "stratum-observer";
 /// The default no-job timeout in seconds.
 const STRATUM_JOB_TIMEOUT_SECONDS: u64 = 60;
+/// How long we wait for a pool to answer our subscribe. A pool that has taken
+/// the connection has nothing to work out before answering, so this is about
+/// giving up on a pool that never will.
+const SUBSCRIBE_RESPONSE_TIMEOUT_SECONDS: u64 = 10;
+/// How long to wait before handing a pool that did not answer our subscribe
+/// back to the caller. Such a pool is overloaded or does not speak stratum,
+/// and asking again right away would make for a new connection and a warning
+/// in the log every ten seconds. With the time we waited for the answer, this
+/// has us try such a pool about once a minute.
+const UNANSWERED_SUBSCRIBE_RETRY_DELAY_SECONDS: u64 = 50;
 /// The default max lifetime of a connection to a stratum server.
 const STRATUM_CONNECTION_MAX_LIFETIME_SECONDS: u32 = 590; // just below 10 minutes as some pools disconnect after 10 minutes
 /// How long to wait before handing a pool whose address we could not work out
@@ -67,6 +77,10 @@ pub struct Client<'a> {
     pool: Pool,
     job_sender: Sender<JobUpdate<'a>>,
     message_id: u64,
+    /// Whether the pool has answered our subscribe and the library has taken
+    /// over the extranonce of the answer. Unlike the status, which the library
+    /// sets back on every answer to a configure, nothing clears it.
+    subscribe_answered: bool,
     time_connected: DateTime<Utc>,
     time_last_notify: Option<Instant>,
     extranonce1: Extranonce<'a>,
@@ -81,6 +95,10 @@ pub struct Client<'a> {
     sender_outgoing: Sender<String>,
     sender_shutdown: Sender<bool>,
     shutting_down: bool,
+    /// How long [Client::run] waits before it returns once the connection is
+    /// over. Set when the client gives up for a reason that connecting again
+    /// right away would only run into again.
+    retry_delay: Option<Duration>,
 }
 
 impl Client<'static> {
@@ -97,6 +115,7 @@ impl Client<'static> {
         Client {
             pool,
             message_id: 0,
+            subscribe_answered: false,
             job_sender,
             time_last_notify: None,
             time_connected: Utc::now(),
@@ -112,6 +131,7 @@ impl Client<'static> {
             sender_outgoing,
             sender_shutdown,
             shutting_down: false,
+            retry_delay: None,
         }
     }
 
@@ -268,28 +288,43 @@ impl Client<'static> {
             }
         });
 
-        // initialize client loop
+        // Set the connection up: say what we support, ask for the extranonce
+        // once, and authorize once the pool has handed it out. Asking again
+        // would only pile up subscriptions at a pool that is slow to answer.
+        {
+            let mut client_ = client.lock().await;
+            client_.send_configure().await;
+            client_.send_subscribe().await;
+        }
+        let subscribe_deadline =
+            Instant::now() + Duration::from_secs(SUBSCRIBE_RESPONSE_TIMEOUT_SECONDS);
         loop {
             let mut client_ = client.lock().await;
-            match client_.status {
-                ClientStatus::Init => client_.send_configure().await,
-                ClientStatus::Configured => client_.send_subscribe().await,
-                ClientStatus::Subscribed => {
-                    client_.send_authorize().await;
-                    break;
-                }
-            }
-            drop(client_);
-            // If we already know we're shutting down, we can break here
-            // and directly go into the wait-for-shutdown loop.
-            if !receiver_shutdown.is_empty() {
-                warn!(
-                    "Existing shutdown signal during client initialization loop for pool '{}'",
-                    pool.name
-                );
+            // We go by a flag of our own rather than by the status the library
+            // keeps: an answer to the configure sets the status back, so one
+            // that comes in after the answer to the subscribe would hide it.
+            if client_.subscribe_answered {
+                client_.send_authorize().await;
                 break;
             }
-            task::sleep(Duration::from_secs(1)).await;
+            // The connection is already going away, so go straight into the
+            // wait-for-shutdown loop below.
+            if client_.shutting_down {
+                break;
+            }
+            if Instant::now() >= subscribe_deadline {
+                warn!(
+                    "Pool '{}' did not answer our subscribe within {}s: giving up on the connection and waiting {}s before trying again",
+                    pool.name, SUBSCRIBE_RESPONSE_TIMEOUT_SECONDS, UNANSWERED_SUBSCRIBE_RETRY_DELAY_SECONDS
+                );
+                client_.retry_delay = Some(Duration::from_secs(
+                    UNANSWERED_SUBSCRIBE_RETRY_DELAY_SECONDS,
+                ));
+                client_.shutdown();
+                break;
+            }
+            drop(client_);
+            task::sleep(Duration::from_millis(100)).await;
         }
 
         // Wait-for-shutdown loop
@@ -298,6 +333,13 @@ impl Client<'static> {
                 Ok(_) => {
                     // Try to shut down the stream. On errors, do nothing - just terminate this client (and open a new one).
                     let _ = arc_stream.shutdown(Shutdown::Both);
+                    // The caller connects again as soon as we return, so
+                    // wait here if the client asked for it - with the
+                    // connection already closed.
+                    let retry_delay = client.lock().await.retry_delay;
+                    if let Some(delay) = retry_delay {
+                        task::sleep(delay).await;
+                    }
                     return;
                 }
                 Err(e) => {
@@ -513,6 +555,11 @@ impl<'a> IsClient<'a> for Client<'a> {
     }
 
     fn set_status(&mut self, status: ClientStatus) {
+        // The library sets this status once it has handled an answer to the
+        // subscribe, and only then.
+        if status == ClientStatus::Subscribed {
+            self.subscribe_answered = true;
+        }
         self.status = status;
     }
 
@@ -749,6 +796,29 @@ mod tests {
         // the client reports to whoever asks it.
         assert_eq!(encode_hex(h.client.extranonce1().as_ref()), "f11f9113");
         assert_eq!(IsClient::extranonce2_size(&h.client), 4);
+    }
+
+    /// A pool may answer the subscribe before the configure. The library sets
+    /// the status back to configured on the answer to the configure, but the
+    /// client still has to know that it has the extranonce: it is what the
+    /// client waits for before it authorizes.
+    #[test]
+    fn a_late_configure_response_does_not_hide_the_subscribe_answer() {
+        let mut h = harness();
+        h.client.status = ClientStatus::Configured;
+        assert!(!h.client.subscribe_answered);
+
+        h.client
+            .handle_message(message(SUBSCRIBE_RESPONSE))
+            .expect("a subscribe response should be handled");
+        assert!(h.client.subscribe_answered);
+        h.client
+            .handle_message(message(CONFIGURE_RESPONSE))
+            .expect("a configure response should be handled");
+
+        assert_eq!(h.client.status, ClientStatus::Configured);
+        assert!(h.client.subscribe_answered);
+        assert_eq!(encode_hex(h.client.extranonce1.as_ref()), "f11f9113");
     }
 
     /// A pool can hand out a new extranonce in the middle of a session. Every
