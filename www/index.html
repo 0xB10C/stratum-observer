@@ -117,8 +117,7 @@
 
       function drawTable() {
         let rows = [];
-        current_jobs.keys().forEach(pool => {
-          const job = current_jobs.get(pool)
+        for (const job of current_jobs.values()) {
           const clone = template.content.cloneNode(true);
           let td = clone.querySelectorAll("td");
           
@@ -209,19 +208,20 @@
             "name": job.pool_name,
             "element": clone
           });
-        });
+        }
 
-        // sort table
+        // sort table: pool names read best from A to Z, the numbers with the
+        // largest value first.
         let sort_by = tableSortOrderSelect.value;
         rows.sort((a, b) => {
-          let keyA = a[sort_by], keyB = b[sort_by];
+          const keyA = a[sort_by], keyB = b[sort_by];
+          if (typeof keyA === "string" && typeof keyB === "string") {
+            return keyA.localeCompare(keyB);
+          }
           if (keyA < keyB) return 1;
           if (keyA > keyB) return -1;
           return 0;
         });
-        if (sort_by == "alphabetically") {
-          rows = rows.reverse();
-        }
         
         tbody.replaceChildren(...rows.map(e => e.element));
       }
