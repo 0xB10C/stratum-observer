@@ -1039,6 +1039,67 @@ mod tests {
         assert!(!h.client.shutting_down);
     }
 
+    /// A pool can say no to our authorize with an error instead of a result of
+    /// false. Read from a line, a response with an error is an OkResponse like
+    /// any other; only a response built in code with an error is an
+    /// ErrorResponse. The pool can only send us the first kind, but the client
+    /// reads a refusal from either, as a refusal we miss leaves us sitting on
+    /// a connection that will never carry a job.
+    #[test]
+    fn a_refusal_is_read_from_either_kind_of_response() {
+        let mut h = harness();
+        h.client.status = ClientStatus::Configured;
+        h.client
+            .authorize(7, "user".to_string(), "password".to_string())
+            .expect("we can authorize once configured");
+
+        let refusal = json_rpc::Response {
+            id: 7,
+            error: Some(json_rpc::JsonRpcError {
+                code: 24,
+                message: "Unauthorized worker".to_string(),
+                data: None,
+            }),
+            result: serde_json::Value::Null,
+        };
+        // What a pool sends us, and what the same response becomes in code.
+        let from_the_pool = message(
+            r#"{"id":7,"error":{"code":24,"message":"Unauthorized worker","data":null},"result":null}"#,
+        );
+        assert!(matches!(from_the_pool, json_rpc::Message::OkResponse(_)));
+        assert!(h.client.is_refused_authorization(&from_the_pool));
+        assert!(matches!(
+            json_rpc::Message::from(refusal.clone()),
+            json_rpc::Message::ErrorResponse(_)
+        ));
+        assert!(h
+            .client
+            .is_refused_authorization(&json_rpc::Message::OkResponse(refusal.clone())));
+        assert!(h
+            .client
+            .is_refused_authorization(&json_rpc::Message::ErrorResponse(refusal.clone())));
+
+        // A pool saying yes is no refusal, and neither is an error about
+        // something else than the authorize we sent.
+        let accepted = json_rpc::Response {
+            id: 7,
+            error: None,
+            result: serde_json::Value::Bool(true),
+        };
+        assert!(!h
+            .client
+            .is_refused_authorization(&json_rpc::Message::OkResponse(accepted.clone())));
+        assert!(!h
+            .client
+            .is_refused_authorization(&json_rpc::Message::ErrorResponse(accepted)));
+        let about_something_else = json_rpc::Response { id: 99, ..refusal };
+        assert!(!h
+            .client
+            .is_refused_authorization(&json_rpc::Message::ErrorResponse(about_something_else)));
+        // A job is not an answer to anything we sent.
+        assert!(!h.client.is_refused_authorization(&message(NOTIFY)));
+    }
+
     /// The timeouts the client runs with when a pool does not ask for a
     /// shorter connection lifetime.
     fn default_timeouts() -> (u32, Duration) {
