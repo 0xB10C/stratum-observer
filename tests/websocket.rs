@@ -481,3 +481,62 @@ async fn test_closed_job_channel_does_not_crash_the_server() {
     );
     assert_eq!(snapshot[0]["pool_name"], Value::from(warmup.as_str()));
 }
+
+/// Connects a client that says how the connection ended: with the server
+/// closing the websocket, or with the connection simply going away. It sends
+/// "connected" as soon as it is through the handshake, so a test can wait for
+/// it to be there before it makes the server close the connection.
+async fn connect_and_report_the_end(addr: SocketAddr) -> async_channel::Receiver<String> {
+    let (sender, reports) = async_channel::bounded(2);
+    std::thread::spawn(move || {
+        let (mut websocket, _) = match tungstenite::connect(format!("ws://{}", addr)) {
+            Ok(connected) => connected,
+            Err(e) => panic!("the client should be able to connect to {}: {}", addr, e),
+        };
+        if sender.send_blocking("connected".to_string()).is_err() {
+            return;
+        }
+        loop {
+            let report = match websocket.read() {
+                Ok(tungstenite::Message::Close(_)) => "closed".to_string(),
+                Ok(_) => continue,
+                Err(e) => format!("the connection went away: {}", e),
+            };
+            let _ = sender.send_blocking(report);
+            return;
+        }
+    });
+    reports
+}
+
+/// A websocket is closed by saying so, and a client that is only left with a
+/// connection that stopped answering cannot tell a server that is done from
+/// one that broke. So the server says goodbye before it goes.
+#[async_std::test]
+async fn test_a_client_is_told_that_the_server_is_done() {
+    let (addr, sender) = start_server();
+    let pool = unique_name("pool");
+    sender.send(real_block_job(&pool)).await.unwrap();
+    wait_until_known(addr, &pool).await;
+
+    let reports = connect_and_report_the_end(addr).await;
+    assert_eq!(
+        timeout(WAIT, reports.recv())
+            .await
+            .expect("the client should connect")
+            .expect("the client should report that it is connected"),
+        "connected"
+    );
+
+    // Nobody sends jobs anymore, so the server is done with its clients.
+    drop(sender);
+
+    assert_eq!(
+        timeout(WAIT, reports.recv())
+            .await
+            .expect("the server should end the connection")
+            .expect("the client should report how the connection ended"),
+        "closed",
+        "the server should close the websocket instead of letting the connection go"
+    );
+}
