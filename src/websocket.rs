@@ -11,7 +11,8 @@ use log::{debug, info, warn};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use tungstenite::{accept, WebSocket};
@@ -45,6 +46,89 @@ const CLIENT_PING_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The job every pool sent last. Every client gets them when it connects.
 type RecentJobs = Arc<RwLock<BTreeMap<String, JobUpdate<'static>>>>;
+
+/// How many clients may be connected at the same time. Every one of them
+/// needs a thread and a file descriptor, so their number is capped to keep
+/// the machine from running out of either.
+///
+/// The cap protects the server, not the place of any one client. The
+/// connections are not told apart by where they come from, so whoever opens
+/// this many of them keeps everybody else out for as long as they hold them:
+/// a connection that never opens the websocket holds its place for up to
+/// [`HANDSHAKE_TIME_LIMIT`], but one that opened it and then stops reading
+/// holds it until the buffers of the connection are full and a send times
+/// out, which takes a while with a few jobs a second, and one that keeps
+/// reading, however slowly, holds it for as long as it likes. One that went
+/// away holds its place until the server notices: if it closed the
+/// connection, at the next ping at the latest, which comes once it has not
+/// been sent anything for [`CLIENT_PING_INTERVAL`], and if it vanished without
+/// closing it, once sending to it fails.
+pub const MAX_CLIENT_CONNECTIONS: usize = 256;
+
+/// How often at most the log says that new connections are hung up on
+/// because too many clients are connected. A flood of connections would
+/// otherwise flood the log, too.
+const REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Counts a client against the limit of clients connected at the same time.
+/// Dropping it counts the client out again, which happens whichever way the
+/// client's thread ends, a panic included.
+struct ClientSlot(Arc<AtomicUsize>);
+
+impl ClientSlot {
+    /// Counts a client in, as long as fewer than `max_clients` are counted
+    /// already. Only the task accepting the connections hands out slots, so
+    /// no more than `max_clients` of them are held at a time. The count
+    /// itself goes one over for a moment while a slot is refused.
+    fn take(connections: &Arc<AtomicUsize>, max_clients: usize) -> Option<ClientSlot> {
+        // The slot counts itself out again when it is dropped, which is also
+        // what happens when the limit turns out to be reached.
+        let slot = ClientSlot(connections.clone());
+        if connections.fetch_add(1, Ordering::SeqCst) >= max_clients {
+            None
+        } else {
+            Some(slot)
+        }
+    }
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The connections hung up on because too many clients were connected,
+/// since the log last said so.
+#[derive(Default)]
+struct Refusals {
+    count: usize,
+    last_logged: Option<Instant>,
+}
+
+impl Refusals {
+    /// Counts a connection that is hung up on, and says so in the log at
+    /// most once per [`REFUSAL_LOG_INTERVAL`].
+    fn log(&mut self, max_clients: usize) {
+        self.count += 1;
+        if self
+            .last_logged
+            .is_some_and(|logged| logged.elapsed() < REFUSAL_LOG_INTERVAL)
+        {
+            debug!(
+                "Hanging up on a new websocket connection: {} clients are connected already",
+                max_clients
+            );
+            return;
+        }
+        warn!(
+            "Hanging up on new websocket connections: {} clients are connected already. Hung up on {} connection(s) since this was last said",
+            max_clients, self.count
+        );
+        self.count = 0;
+        self.last_logged = Some(Instant::now());
+    }
+}
 
 /// The connection to a client, with a deadline for reading from it.
 ///
@@ -214,6 +298,9 @@ fn serve_client(
     stream: TcpStream,
     mut jobs: JobBroadcastReceiver<JobUpdate<'static>>,
     recent_jobs: RecentJobs,
+    // Holding on to the slot until this function ends counts the client
+    // against the limit for as long as it is connected.
+    _slot: ClientSlot,
     ping_interval: Duration,
 ) {
     // Without the write timeout and the deadline for the handshake, a client
@@ -309,6 +396,17 @@ pub async fn websocket_sender_task_with_listener(
     receiver: Receiver<JobUpdate<'static>>,
     listener: TcpListener,
 ) {
+    websocket_sender_task_with_listener_and_limit(receiver, listener, MAX_CLIENT_CONNECTIONS).await
+}
+
+/// The same, with the number of clients that may be connected at the same
+/// time given instead of taken from [`MAX_CLIENT_CONNECTIONS`]. Tests use
+/// this to reach the limit without opening hundreds of connections.
+pub async fn websocket_sender_task_with_listener_and_limit(
+    receiver: Receiver<JobUpdate<'static>>,
+    listener: TcpListener,
+    max_clients: usize,
+) {
     // a broadcast channel is used to fan-out the jobs to all websocket
     // subscribers. One 'inactive' receiver is just used for cloning new
     // broadcast receivers. The sender overflows to make sure we allways
@@ -371,7 +469,17 @@ pub async fn websocket_sender_task_with_listener(
         }
     });
 
+    let connections = Arc::new(AtomicUsize::new(0));
+    let mut refusals = Refusals::default();
     while let Ok(stream) = stream_receiver.recv().await {
+        let slot = match ClientSlot::take(&connections, max_clients) {
+            Some(slot) => slot,
+            None => {
+                refusals.log(max_clients);
+                let _ = stream.shutdown(Shutdown::Both);
+                continue;
+            }
+        };
         let jobs = inactive_broadcast_receiver.clone().activate();
         let recent_jobs_read = recent_jobs_rwl_arc.clone();
         // Handing the connection over to a thread of its own is all that
@@ -379,8 +487,10 @@ pub async fn websocket_sender_task_with_listener(
         // run on the threads the async tasks run on.
         if let Err(e) = std::thread::Builder::new()
             .name("websocket-client".to_string())
-            .spawn(move || serve_client(stream, jobs, recent_jobs_read, CLIENT_PING_INTERVAL))
+            .spawn(move || serve_client(stream, jobs, recent_jobs_read, slot, CLIENT_PING_INTERVAL))
         {
+            // The slot was dropped together with the thread that never
+            // started, so the client is counted out again.
             warn!("Could not start a thread for a new websocket client: {}", e);
         }
     }
@@ -444,16 +554,19 @@ mod tests {
 
     /// Takes in the next connection on the listener and serves it on a thread
     /// of its own, the way the server does, but pinging the client every
-    /// [`PING_INTERVAL`].
+    /// [`PING_INTERVAL`]. The client is counted in `connections` while it is
+    /// served.
     fn serve_next_client(
         listener: &TcpListener,
         new_jobs: &async_broadcast::InactiveReceiver<JobUpdate<'static>>,
         recent_jobs: &RecentJobs,
+        connections: &Arc<AtomicUsize>,
     ) -> std::thread::JoinHandle<()> {
         let (stream, _) = listener.accept().expect("the client should connect");
         let jobs = new_jobs.activate_cloned();
         let recent_jobs = recent_jobs.clone();
-        std::thread::spawn(move || serve_client(stream, jobs, recent_jobs, PING_INTERVAL))
+        let slot = ClientSlot::take(connections, usize::MAX).expect("there is no limit");
+        std::thread::spawn(move || serve_client(stream, jobs, recent_jobs, slot, PING_INTERVAL))
     }
 
     /// Opens a websocket to the address.
@@ -471,7 +584,8 @@ mod tests {
     /// Clients that opened the websocket and went away again are let go of,
     /// even when no job comes in at all, like while the pools cannot be
     /// reached. Noticed only once sending a job to them fails, they would keep
-    /// their threads for good then. A client that stays is kept all the same.
+    /// their threads, and their places among the clients served at once, for
+    /// good then. A client that stays is kept all the same.
     #[test]
     fn test_clients_that_left_are_let_go_of_without_any_job() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("binding a free port should work");
@@ -480,6 +594,7 @@ mod tests {
         let (sender, receiver) = broadcast::<JobUpdate<'static>>(10);
         let new_jobs = receiver.deactivate();
         let recent_jobs: RecentJobs = Arc::new(RwLock::new(BTreeMap::new()));
+        let connections = Arc::new(AtomicUsize::new(0));
 
         // A client that stays and reads what it is sent, which answers the
         // pings, too.
@@ -492,13 +607,13 @@ mod tests {
                 }
             }
         });
-        let staying = serve_next_client(&listener, &new_jobs, &recent_jobs);
+        let staying = serve_next_client(&listener, &new_jobs, &recent_jobs, &connections);
 
         // Clients that open the websocket and hang up right away.
         let leaving: Vec<std::thread::JoinHandle<()>> = (0..3)
             .map(|_| {
                 let client = std::thread::spawn(move || drop(open_websocket(addr)));
-                let thread = serve_next_client(&listener, &new_jobs, &recent_jobs);
+                let thread = serve_next_client(&listener, &new_jobs, &recent_jobs, &connections);
                 client.join().expect("the client should not panic");
                 thread
             })
@@ -512,6 +627,12 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        // And they are counted out again, so their places are free.
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            1,
+            "only the client that stays should be counted"
+        );
 
         // The client that stays is pinged over and over and still served.
         let start = Instant::now();
@@ -575,6 +696,24 @@ mod tests {
         assert!(
             !connection.discard_incoming(),
             "the client reset the connection"
+        );
+    }
+
+    /// Only the first client hung up on in a while is mentioned as a warning.
+    /// The ones after it are counted, and the count goes into the next one.
+    #[test]
+    fn test_clients_hung_up_on_are_counted_until_the_next_warning() {
+        let mut refusals = Refusals::default();
+        refusals.log(1);
+        assert_eq!(refusals.count, 0, "the first one should be warned about");
+        refusals.log(1);
+        refusals.log(1);
+        assert_eq!(refusals.count, 2, "the ones soon after should be counted");
+        refusals.last_logged = Instant::now().checked_sub(REFUSAL_LOG_INTERVAL);
+        refusals.log(1);
+        assert_eq!(
+            refusals.count, 0,
+            "a while later they should be warned about"
         );
     }
 }
