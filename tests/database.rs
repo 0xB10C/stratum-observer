@@ -344,9 +344,12 @@ async fn test_the_backlog_is_thrown_away_only_after_repeated_failures() {
     // Port 1 is not open, so the writer cannot reach a database at all. No
     // test database is needed for this.
     let db_url = "postgres://127.0.0.1:1/nothing".to_string();
-    // Long enough that only a few attempts happen while the test looks at the
-    // jobs still waiting.
-    let retry_delay = Duration::from_millis(200);
+    let retry_delay = Duration::from_millis(100);
+    // The writer tries right away and then once more per delay, so the attempt
+    // that throws the backlog away is this long after it started. Both bounds
+    // below are counted from there, so the test pins the threshold instead of
+    // waiting out a budget that any number of attempts fits into.
+    let until_discard = retry_delay * (DISCARD_BACKLOG_AFTER_ATTEMPTS - 1);
 
     let (sender, receiver) = async_channel::unbounded();
     for _ in 0..3 {
@@ -355,28 +358,33 @@ async fn test_the_backlog_is_thrown_away_only_after_repeated_failures() {
             .await
             .unwrap();
     }
+    let started = std::time::Instant::now();
     task::spawn(async move { db_writer_task(receiver, &db_url, retry_delay).await });
 
-    // A couple of failed attempts in, the jobs are all still there: the
-    // database may well be back for the next attempt.
-    task::sleep(retry_delay * 2).await;
+    // Shortly before that attempt the jobs are all still there: the database
+    // may well be back for the next one. The writer waits out the delay
+    // between two attempts, so it cannot be further along than this.
+    task::sleep(until_discard - retry_delay / 2).await;
     assert_eq!(
         sender.len(),
         3,
-        "the jobs should still be waiting after a few failed attempts"
+        "the jobs should still be waiting until {} attempts have failed",
+        DISCARD_BACKLOG_AFTER_ATTEMPTS
     );
 
-    // After DISCARD_BACKLOG_AFTER_ATTEMPTS attempts the database has been gone
-    // for a while and the jobs are given up on.
-    let start = std::time::Instant::now();
+    // Once that attempt has failed too the jobs are given up on, and not much
+    // later: the channel has no bound and would grow until the tool runs out
+    // of memory.
+    let deadline = until_discard + Duration::from_secs(2);
     while !sender.is_empty() {
         assert!(
-            start.elapsed() < WAIT,
-            "the {} jobs should have been thrown away after {} failed attempts",
+            started.elapsed() < deadline,
+            "the {} jobs should have been thrown away {:?} after the start, once {} attempts had failed",
             sender.len(),
+            deadline,
             DISCARD_BACKLOG_AFTER_ATTEMPTS,
         );
-        task::sleep(Duration::from_millis(20)).await;
+        task::sleep(Duration::from_millis(10)).await;
     }
 }
 
