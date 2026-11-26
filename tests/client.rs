@@ -60,6 +60,20 @@ async fn run_returns(run: task::JoinHandle<()>) {
         .expect("the client should give up on the connection and return");
 }
 
+/// Asserts that no job is handed on, within the time one would be.
+async fn no_job(jobs: &Receiver<JobUpdate<'static>>) {
+    match timeout(Duration::from_secs(2), jobs.recv()).await {
+        Err(_) => {}
+        // The client gave up on the connection, so there is nobody left to
+        // send a job either.
+        Ok(Err(_)) => {}
+        Ok(Ok(job)) => panic!(
+            "no job should have been handed on, got job '{}' with an extranonce2 of {} bytes",
+            job.job.job_id, job.extranonce2_size
+        ),
+    }
+}
+
 /// Waits for the next request the client sends to the pool.
 async fn next_request(server: &FakePool) -> json_rpc::StandardRequest {
     let line = timeout(SOON, server.requests.recv())
@@ -76,6 +90,48 @@ async fn next_job(jobs: &Receiver<JobUpdate<'static>>) -> JobUpdate<'static> {
         .await
         .expect("a job should arrive before the timeout")
         .expect("the job channel should still be open")
+}
+
+/// Collects the warnings and errors the client logs, so a test can check that
+/// a problem was reported and not just swallowed.
+mod log_capture {
+    use log::{LevelFilter, Log, Metadata, Record};
+    use std::sync::{Mutex, Once};
+
+    static MESSAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static LOGGER: Capture = Capture;
+    static START: Once = Once::new();
+
+    struct Capture;
+
+    impl Log for Capture {
+        fn enabled(&self, _: &Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &Record) {
+            if let Ok(mut messages) = MESSAGES.lock() {
+                messages.push(record.args().to_string());
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    /// Starts collecting. Every test that looks at the log calls this; only the
+    /// first call does anything, as a process has a single logger.
+    pub fn start() {
+        START.call_once(|| {
+            let _ = log::set_logger(&LOGGER);
+            log::set_max_level(LevelFilter::Warn);
+        });
+    }
+
+    /// Whether anything logged so far contains the given text.
+    pub fn logged(text: &str) -> bool {
+        MESSAGES
+            .lock()
+            .map(|messages| messages.iter().any(|message| message.contains(text)))
+            .unwrap_or(false)
+    }
 }
 
 #[async_std::test]
@@ -179,6 +235,36 @@ async fn a_pool_that_ignores_the_configure_still_gets_a_job_through() {
     let job = next_job(&jobs).await;
     assert_eq!(job.job.job_id, fake_pool::JOB_ID);
     assert_eq!(encode_hex(job.extranonce1.as_ref()), fake_pool::EXTRANONCE1);
+}
+
+/// Both the extranonce1 and the size of the extranonce2 come out of the answer
+/// to the subscribe, and the coinbase of a job can not be put back together
+/// without them. Until that answer arrives the client only holds placeholders,
+/// so a job that comes in early would be recorded with made up values - and a
+/// pool whose extranonce happens to have the same shape would leave rows that
+/// look perfectly healthy.
+#[async_std::test]
+async fn a_job_before_the_subscribe_answer_is_not_recorded() {
+    log_capture::start();
+    let name = "Early Job";
+    let server = FakePool::start(Behaviour::NeverAnswerSubscribe).await;
+    // No max lifetime, so nothing hurries the connection along.
+    let (run, jobs) = start_client(pool(name, &server.address, None));
+    // Wait until the client has asked for the extranonce it is missing.
+    loop {
+        if next_request(&server).await.method == "mining.subscribe" {
+            break;
+        }
+    }
+
+    server.send(&fake_pool::notify()).await;
+
+    no_job(&jobs).await;
+    assert!(
+        log_capture::logged(&format!("'{}' sent a job before", name)),
+        "the client should report the job it dropped"
+    );
+    drop(run);
 }
 
 /// The jobs are the whole point of a connection, so a client whose jobs go

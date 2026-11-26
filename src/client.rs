@@ -74,6 +74,9 @@ pub struct Client<'a> {
     version_rolling_mask: Option<HexU32Be>,
     version_rolling_min_bit: Option<HexU32Be>,
     status: ClientStatus,
+    /// Whether the pool has handed out the extranonce we build the coinbases
+    /// of its jobs with. Until it has, the client only holds placeholders.
+    subscribed: bool,
     last_notify: Option<server_to_client::Notify<'a>>,
     sent_authorize_request: Vec<(u64, String)>, // (id, user_name)
     authorized: Vec<String>,
@@ -105,6 +108,7 @@ impl Client<'static> {
             version_rolling_mask: None,
             version_rolling_min_bit: None,
             status: ClientStatus::Init,
+            subscribed: false,
             last_notify: None,
             sent_authorize_request: vec![],
             authorized: vec![],
@@ -443,6 +447,20 @@ impl<'a> IsClient<'a> for Client<'a> {
     }
 
     fn handle_notify(&mut self, notify: server_to_client::Notify<'a>) -> Result<(), Error<'a>> {
+        // The coinbase of a job can only be put back together with the
+        // extranonce the pool hands out when we subscribe. Before that answer
+        // the client holds placeholders, and a pool that happens to use an
+        // extranonce of the same shape would leave us with rows that look
+        // perfectly healthy while naming an extranonce nobody mined with. So
+        // we drop the job, and we do not let it count as a job either: a pool
+        // must not be able to hold a connection open with jobs we throw away.
+        if !self.subscribed {
+            warn!(
+                "'{}' sent a job before handing out an extranonce: dropping the job",
+                self.pool.name
+            );
+            return Ok(());
+        }
         self.time_last_notify = Some(Instant::now());
         self.last_notify = Some(notify.clone());
         let job_update = JobUpdate {
@@ -481,6 +499,9 @@ impl<'a> IsClient<'a> for Client<'a> {
         &mut self,
         _subscribe: &server_to_client::Subscribe<'a>,
     ) -> Result<(), Error<'a>> {
+        // The library applies the extranonce of the answer as soon as we
+        // return, so from here on the client can report jobs.
+        self.subscribed = true;
         Ok(())
     }
 
@@ -816,6 +837,26 @@ mod tests {
         let reported = IsClient::last_notify(&h.client).expect("the last job is reported");
         assert_eq!(reported.job_id, "job1");
         assert_eq!(reported.version, HexU32Be(0x20000000));
+    }
+
+    /// A job that arrives before the pool answered the subscribe is dropped:
+    /// the only extranonce the client could record it with is the placeholder
+    /// it starts out with, which nobody is mining with.
+    #[test]
+    fn a_notify_before_the_subscribe_response_is_dropped() {
+        let mut h = harness();
+        h.client.status = ClientStatus::Configured;
+
+        h.client
+            .handle_message(message(NOTIFY))
+            .expect("a notify should be handled");
+
+        assert!(h.job_receiver.is_empty(), "no job should be recorded");
+        // A job we throw away is not a job the pool sent us, so it must not
+        // keep the connection alive either.
+        assert!(h.client.time_last_notify.is_none());
+        assert!(h.client.last_notify.is_none());
+        assert!(!h.client.shutting_down);
     }
 
     /// Handing on the jobs is the whole point of the connection, so a client
