@@ -380,10 +380,10 @@ impl Client<'static> {
     /// library left behind half-done goes away with it, and the caller opens
     /// a new connection once [Client::run] has waited a while.
     ///
-    /// The overlong hex field only panics where arithmetic overflow is
-    /// checked, as it is in a debug build. Without the checks the subtraction
-    /// that works out its length wraps, and the library loops until the
-    /// process runs out of memory, which nothing here can catch.
+    /// The overlong hex field only panics because arithmetic overflow is
+    /// checked, in release builds too (see Cargo.toml). Without the checks the
+    /// subtraction that works out its length wraps, and the library loops
+    /// until the process runs out of memory, which nothing here can catch.
     fn handle_parsed_message(&mut self, msg: json_rpc::Message, line: &str) {
         match catch_unwind(AssertUnwindSafe(|| self.handle_message(msg))) {
             Ok(Ok(_)) => {}
