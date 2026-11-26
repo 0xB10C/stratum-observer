@@ -346,17 +346,183 @@ async fn test_the_writer_reconnects_after_the_connection_was_cut() {
         "the connection of the writer should have been cut"
     );
 
-    // The job that is on its way when the connection is cut goes down with it.
-    // The ones after it are written once the writer has reconnected.
+    // The jobs sent after the cut are written once the writer has reconnected.
+    // The first of them runs into the connection that is gone and is kept for
+    // the new one, so none of them is lost.
     sender.send(real_block_job(&pool)).await.unwrap();
     sender.send(real_block_job(&pool)).await.unwrap();
 
-    let rows = wait_for_rows(&mut conn, &pool, 2).await;
+    let rows = wait_for_rows(&mut conn, &pool, 3).await;
     assert_eq!(
         rows.len(),
-        2,
-        "the job sent after the cut should be in the database"
+        3,
+        "the jobs sent after the cut should be in the database"
     );
+}
+
+/// Cuts the connection of whoever writes a job of the given pool, for the
+/// first few of those jobs. A sequence counts the writes, because it keeps
+/// counting even though the insert that was cut never finishes.
+struct ConnectionCutter {
+    name: String,
+}
+
+impl ConnectionCutter {
+    fn install(conn: &mut PgConnection, pool_name: &str, cuts: i64) -> ConnectionCutter {
+        let name = unique_name("cut").replace('-', "_");
+        change_table(conn, &format!("CREATE SEQUENCE {name}_seq"))
+            .expect("creating the sequence should work");
+        change_table(
+            conn,
+            &format!(
+                "CREATE FUNCTION {name}() RETURNS trigger AS $$ BEGIN \
+                 IF NEW.pool = '{pool_name}' THEN \
+                 IF nextval('{name}_seq') <= {cuts} THEN \
+                 PERFORM pg_terminate_backend(pg_backend_pid()); \
+                 END IF; END IF; RETURN NEW; END; $$ LANGUAGE plpgsql"
+            ),
+        )
+        .expect("creating the trigger function should work");
+        change_table(
+            conn,
+            &format!(
+                "CREATE TRIGGER {name} BEFORE INSERT ON job_updates \
+                 FOR EACH ROW EXECUTE FUNCTION {name}()"
+            ),
+        )
+        .expect("creating the trigger should work");
+        ConnectionCutter { name }
+    }
+
+    fn remove(self, conn: &mut PgConnection) {
+        let _ = change_table(conn, &format!("DROP TRIGGER {} ON job_updates", self.name));
+        let _ = change_table(conn, &format!("DROP FUNCTION {}()", self.name));
+        let _ = change_table(conn, &format!("DROP SEQUENCE {}_seq", self.name));
+    }
+}
+
+/// A connection that breaks while a job is on its way into the database used
+/// to cost that job: it was out of the channel already and never written. The
+/// writer keeps it instead and writes it on the next connection.
+#[async_std::test]
+async fn test_the_job_in_flight_is_written_after_a_reconnect() {
+    let db_url = match test_database_url() {
+        Some(url) => url,
+        None => return,
+    };
+    let mut conn = connect(&db_url);
+    let pool = unique_name("pool");
+    // The first write of this pool cuts the connection, the one after it works.
+    let cutter = ConnectionCutter::install(&mut conn, &pool, 1);
+
+    let job = real_block_job(&pool);
+    let (sender, receiver) = async_channel::unbounded();
+    sender.send(job.clone()).await.unwrap();
+    let url = db_url.clone();
+    task::spawn(async move { db_writer_task(receiver, &url, RETRY_DELAY).await });
+
+    let rows = wait_for_rows(&mut conn, &pool, 1).await;
+    assert_eq!(
+        rows.len(),
+        1,
+        "the job that was in flight should be in the database"
+    );
+    assert_row_matches_job(&rows[0], &job);
+
+    cutter.remove(&mut conn);
+}
+
+/// A job that is kept for the next connection must not be kept forever. If
+/// something lets the connection and the migrations through but breaks the
+/// connection on every insert of that job, a proxy in between for example,
+/// every failed attempt still counts. Once there are enough of them, the job
+/// is thrown away with the ones waiting behind it, and the jobs that come after
+/// that are written. Counting the attempts from one again after each insert
+/// would keep the writer on that one job forever, with nothing behind it
+/// written and the channel growing without bounds.
+#[async_std::test]
+async fn test_failures_while_writing_reach_the_discard_threshold() {
+    let db_url = match test_database_url() {
+        Some(url) => url,
+        None => return,
+    };
+    let mut conn = connect(&db_url);
+    let pool = unique_name("pool");
+    let after_pool = unique_name("pool");
+    // Every write of this pool cuts the connection, so the connection and the
+    // migrations always work and the insert never does.
+    let cutter = ConnectionCutter::install(&mut conn, &pool, i64::MAX);
+    let retry_delay = Duration::from_millis(100);
+
+    let (sender, receiver) = async_channel::unbounded();
+    for _ in 0..4 {
+        sender.send(real_block_job(&pool)).await.unwrap();
+    }
+    let url = db_url.clone();
+    task::spawn(async move { db_writer_task(receiver, &url, retry_delay).await });
+
+    // The count reaches the threshold and the jobs are given up on, the one
+    // that was tried again and again as well as the ones waiting behind it.
+    let start = std::time::Instant::now();
+    while !sender.is_empty() {
+        assert!(
+            start.elapsed() < WAIT,
+            "the {} jobs should have been thrown away after {} attempts that failed while writing",
+            sender.len(),
+            DISCARD_BACKLOG_AFTER_ATTEMPTS,
+        );
+        task::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The writer waits out the delay before its next attempt now. A job sent
+    // in that time is not stuck behind the one that never goes in.
+    task::sleep(retry_delay / 2).await;
+    sender.send(real_block_job(&after_pool)).await.unwrap();
+    wait_for_rows(&mut conn, &after_pool, 1).await;
+    assert!(
+        rows_of_pool(&mut conn, &pool).is_empty(),
+        "no job that breaks the connection should be in the database"
+    );
+
+    cutter.remove(&mut conn);
+}
+
+/// A writer that still holds a job nobody can write stops once nobody sends
+/// jobs anymore: it gives up on that job after the usual number of attempts
+/// instead of trying it forever.
+#[async_std::test]
+async fn test_a_writer_holding_a_job_that_never_goes_in_stops() {
+    let db_url = match test_database_url() {
+        Some(url) => url,
+        None => return,
+    };
+    let mut conn = connect(&db_url);
+    let pool = unique_name("pool");
+    // Every write of this pool cuts the connection.
+    let cutter = ConnectionCutter::install(&mut conn, &pool, i64::MAX);
+
+    let (sender, receiver) = async_channel::unbounded();
+    sender.send(real_block_job(&pool)).await.unwrap();
+    let url = db_url.clone();
+    let writer = task::spawn(async move { db_writer_task(receiver, &url, RETRY_DELAY).await });
+
+    // Once the writer has taken the job out of the channel, nobody sends jobs
+    // anymore, for example because the main task stopped.
+    let start = std::time::Instant::now();
+    while !sender.is_empty() {
+        assert!(
+            start.elapsed() < WAIT,
+            "the writer should have taken the job"
+        );
+        task::sleep(Duration::from_millis(5)).await;
+    }
+    drop(sender);
+
+    timeout(WAIT, writer)
+        .await
+        .expect("the writer should stop once it has given up on the job it holds");
+
+    cutter.remove(&mut conn);
 }
 
 /// The jobs waiting for a database that cannot be reached are thrown away at
