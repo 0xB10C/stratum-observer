@@ -31,6 +31,14 @@ const STRATUM_CONNECTION_MAX_LIFETIME_SECONDS: u32 = 590; // just below 10 minut
 /// back to the caller, so it doesn't retry in a tight loop.
 const ENDPOINT_RETRY_DELAY_SECONDS: u64 = 3;
 
+/// How long to wait before handing a pool that refused to authorize us back
+/// to the caller. A refusal is almost always a user name or password the pool
+/// does not know, which only a change to the configuration fixes, and a pool
+/// may ban an address that keeps knocking. A minute makes that about 1,400
+/// attempts a day instead of one every two seconds, and still picks a pool up
+/// again soon after a refusal that was only a hiccup on its side.
+const REFUSED_AUTHORIZATION_RETRY_DELAY_SECONDS: u64 = 60;
+
 /// Why the client gives up on a connection to a pool.
 #[derive(Debug, PartialEq, Eq)]
 enum DisconnectReason {
@@ -81,6 +89,10 @@ pub struct Client<'a> {
     sender_outgoing: Sender<String>,
     sender_shutdown: Sender<bool>,
     shutting_down: bool,
+    /// How long [Client::run] waits before it returns once the connection is
+    /// over. Set when the client gives up for a reason that connecting again
+    /// right away would only run into again.
+    retry_delay: Option<Duration>,
 }
 
 impl Client<'static> {
@@ -112,6 +124,7 @@ impl Client<'static> {
             sender_outgoing,
             sender_shutdown,
             shutting_down: false,
+            retry_delay: None,
         }
     }
 
@@ -298,6 +311,13 @@ impl Client<'static> {
                 Ok(_) => {
                     // Try to shut down the stream. On errors, do nothing - just terminate this client (and open a new one).
                     let _ = arc_stream.shutdown(Shutdown::Both);
+                    // The caller connects again as soon as we return, so
+                    // wait here if the client asked for it - with the
+                    // connection already closed.
+                    let retry_delay = client.lock().await.retry_delay;
+                    if let Some(delay) = retry_delay {
+                        task::sleep(delay).await;
+                    }
                     return;
                 }
                 Err(e) => {
@@ -318,6 +338,30 @@ impl Client<'static> {
         client.shutdown();
     }
 
+    /// Whether the message is a pool saying no to the authorize we sent. A
+    /// pool that will not have us sends us no jobs, so there is nothing to
+    /// wait for on the connection - and sitting on it until it reaches its age
+    /// makes the next attempt look like the first one.
+    fn is_refused_authorization(&self, msg: &json_rpc::Message) -> bool {
+        // A pool can say no either with a result of false or with an error.
+        // A response read from a line is always an OkResponse, even one that
+        // carries an error: the library tries the kinds of message in turn,
+        // and OkResponse comes first and holds the same fields. Only a
+        // response built in code can be an ErrorResponse, which we read just
+        // the same.
+        let response = match msg {
+            json_rpc::Message::OkResponse(response) => response,
+            json_rpc::Message::ErrorResponse(response) => response,
+            _ => return false,
+        };
+        let answers_our_authorize = self
+            .sent_authorize_request
+            .iter()
+            .any(|(id, _)| *id == response.id);
+        answers_our_authorize
+            && (response.error.is_some() || response.result != serde_json::Value::Bool(true))
+    }
+
     async fn parse_message(
         &mut self,
         incoming_message: Result<String, async_channel::TryRecvError>,
@@ -326,11 +370,22 @@ impl Client<'static> {
             debug!("recv from {}: {}", self.pool.name, line);
             match serde_json::from_str(&line) {
                 Ok(msg) => {
+                    let refused_us = self.is_refused_authorization(&msg);
                     if let Err(e) = self.handle_message(msg) {
                         warn!(
                             "could not handle '{}' message (ignoring): {}",
                             self.pool.name, e
                         );
+                    }
+                    if refused_us {
+                        error!(
+                            "'{}' refused to authorize '{}': giving up on the connection and waiting {}s before trying again",
+                            self.pool.name, self.pool.user, REFUSED_AUTHORIZATION_RETRY_DELAY_SECONDS
+                        );
+                        self.retry_delay = Some(Duration::from_secs(
+                            REFUSED_AUTHORIZATION_RETRY_DELAY_SECONDS,
+                        ));
+                        self.shutdown();
                     }
                 }
                 Err(e) => {
@@ -843,6 +898,27 @@ mod tests {
             h.receiver_outgoing.is_closed(),
             "the outbound send task should be stopped"
         );
+    }
+
+    /// A pool that refused to authorize us will almost always refuse us again.
+    /// The client gives up on the connection and has [Client::run] wait before
+    /// the caller connects again, rather than knock on the pool every couple
+    /// of seconds.
+    #[async_std::test]
+    async fn a_refused_authorize_gives_up_and_waits_before_trying_again() {
+        let mut h = harness();
+        h.client.status = ClientStatus::Configured;
+        h.client
+            .authorize(7, "user".to_string(), "password".to_string())
+            .expect("we can authorize once configured");
+        assert_eq!(h.client.retry_delay, None);
+
+        h.client
+            .parse_message(Ok(r#"{"id":7,"error":null,"result":false}"#.to_string()))
+            .await;
+
+        assert!(h.client.shutting_down);
+        assert_eq!(h.client.retry_delay, Some(Duration::from_secs(60)));
     }
 
     #[test]

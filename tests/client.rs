@@ -52,12 +52,43 @@ fn start_client(pool: Pool) -> (task::JoinHandle<()>, Receiver<JobUpdate<'static
     (handle, job_receiver)
 }
 
+/// Waits for the client to hang up on the pool, then checks that `run` does
+/// not return right away: the caller in `main.rs` connects again as soon as
+/// it does, and for some reasons to give up on a pool that would only run
+/// into the same thing again. The test does not sit out the wait, it cancels
+/// the client instead.
+async fn hangs_up_and_waits(server: &FakePool, mut run: task::JoinHandle<()>) {
+    timeout(SOON, server.client_gone.recv())
+        .await
+        .expect("the client should hang up on the pool")
+        .expect("the channel should still be open");
+    assert!(
+        timeout(Duration::from_secs(1), &mut run).await.is_err(),
+        "the client should wait before handing the pool back to the caller"
+    );
+    run.cancel().await;
+}
+
 /// Waits for the client to give up on its connection and return, the way the
 /// caller in `main.rs` needs it to to open a new one.
 async fn run_returns(run: task::JoinHandle<()>) {
     timeout(SOON, run)
         .await
         .expect("the client should give up on the connection and return");
+}
+
+/// Asserts that no job is handed on, within the time one would be.
+async fn no_job(jobs: &Receiver<JobUpdate<'static>>) {
+    match timeout(Duration::from_secs(2), jobs.recv()).await {
+        Err(_) => {}
+        // The client gave up on the connection, so there is nobody left to
+        // send a job either.
+        Ok(Err(_)) => {}
+        Ok(Ok(job)) => panic!(
+            "no job should have been handed on, got job '{}' with an extranonce2 of {} bytes",
+            job.job.job_id, job.extranonce2_size
+        ),
+    }
 }
 
 /// Waits for the next request the client sends to the pool.
@@ -76,6 +107,48 @@ async fn next_job(jobs: &Receiver<JobUpdate<'static>>) -> JobUpdate<'static> {
         .await
         .expect("a job should arrive before the timeout")
         .expect("the job channel should still be open")
+}
+
+/// Collects the warnings and errors the client logs, so a test can check that
+/// a problem was reported and not just swallowed.
+mod log_capture {
+    use log::{LevelFilter, Log, Metadata, Record};
+    use std::sync::{Mutex, Once};
+
+    static MESSAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static LOGGER: Capture = Capture;
+    static START: Once = Once::new();
+
+    struct Capture;
+
+    impl Log for Capture {
+        fn enabled(&self, _: &Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &Record) {
+            if let Ok(mut messages) = MESSAGES.lock() {
+                messages.push(record.args().to_string());
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    /// Starts collecting. Every test that looks at the log calls this; only the
+    /// first call does anything, as a process has a single logger.
+    pub fn start() {
+        START.call_once(|| {
+            let _ = log::set_logger(&LOGGER);
+            log::set_max_level(LevelFilter::Warn);
+        });
+    }
+
+    /// Whether anything logged so far contains the given text.
+    pub fn logged(text: &str) -> bool {
+        MESSAGES
+            .lock()
+            .map(|messages| messages.iter().any(|message| message.contains(text)))
+            .unwrap_or(false)
+    }
 }
 
 #[async_std::test]
@@ -249,6 +322,42 @@ async fn the_client_hangs_up_once_the_connection_is_too_old() {
         .await
         .expect("the pool should see the connection go away")
         .expect("the channel should still be open");
+}
+
+/// A pool that will not authorize us sends us no jobs, so there is nothing to
+/// wait for. The client used to stay on the connection until it reached its
+/// age, which hid the problem for ten minutes at a time. It hangs up right
+/// away now, but waits before it hands the pool back to the caller: the pool
+/// would only refuse us again, and might ban us for asking every few seconds.
+async fn a_pool_that_refuses_the_authorize(name: &str, response: &str) {
+    log_capture::start();
+    let server = FakePool::start(Behaviour::RefuseAuthorize(response.to_string())).await;
+    // No max lifetime: only the refusal itself can end this connection.
+    let (run, jobs) = start_client(pool(name, &server.address, None));
+
+    hangs_up_and_waits(&server, run).await;
+    no_job(&jobs).await;
+    assert!(
+        log_capture::logged(&format!(
+            "'{}' refused to authorize '{}': giving up on the connection and waiting 60s",
+            name, POOL_USER
+        )),
+        "the client should report that it was not authorized, and that it waits"
+    );
+}
+
+#[async_std::test]
+async fn a_pool_that_says_no_to_the_authorize_is_given_up_on() {
+    a_pool_that_refuses_the_authorize("Unwelcoming Pool", r#""error":null,"result":false"#).await;
+}
+
+#[async_std::test]
+async fn a_pool_that_answers_the_authorize_with_an_error_is_given_up_on() {
+    a_pool_that_refuses_the_authorize(
+        "Erroring Pool",
+        r#""error":{"code":24,"message":"Unauthorized worker","data":null},"result":null"#,
+    )
+    .await;
 }
 
 /// Once the client has stopped, nothing of it keeps running. The jobs channel
