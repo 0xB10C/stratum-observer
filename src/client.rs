@@ -13,6 +13,7 @@ use chrono::prelude::*;
 use chrono::TimeDelta;
 use log::warn;
 use log::{debug, error, info};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 use sv1_api::{
     client_to_server,
@@ -30,6 +31,16 @@ const STRATUM_CONNECTION_MAX_LIFETIME_SECONDS: u32 = 590; // just below 10 minut
 /// How long to wait before handing a pool whose address we could not work out
 /// back to the caller, so it doesn't retry in a tight loop.
 const ENDPOINT_RETRY_DELAY_SECONDS: u64 = 3;
+/// How much of a line from a pool we put into a log message. A pool can send
+/// us a very long line, which we don't want to repeat in full.
+const LOGGED_LINE_LIMIT: usize = 256;
+/// How long to wait before handing a pool back to the caller after one of its
+/// messages crashed the stratum library. A pool whose handshake holds such a
+/// message sends it on every connection, which would otherwise make for a new
+/// connection and an error in the log every couple of seconds. A pool hands
+/// out a job right after the handshake, so a message that crashes the library
+/// only once costs us about this long without jobs.
+const CRASHING_MESSAGE_RETRY_DELAY_SECONDS: u64 = 30;
 
 /// Why the client gives up on a connection to a pool.
 #[derive(Debug, PartialEq, Eq)]
@@ -58,6 +69,15 @@ fn should_disconnect(
     }
 }
 
+/// A line from a pool as it goes into a log message: a pool can send us lines
+/// that are far too long to log in full.
+fn shortened(line: &str) -> String {
+    match line.char_indices().nth(LOGGED_LINE_LIMIT) {
+        Some((end, _)) => format!("{}... ({} bytes in total)", &line[..end], line.len()),
+        None => line.to_string(),
+    }
+}
+
 fn extranonce_from_hex<'a>(hex: &str) -> Extranonce<'a> {
     let data = utils::decode_hex(hex).unwrap();
     Extranonce::try_from(data).expect("Failed to convert hex to U256")
@@ -81,6 +101,10 @@ pub struct Client<'a> {
     sender_outgoing: Sender<String>,
     sender_shutdown: Sender<bool>,
     shutting_down: bool,
+    /// How long [Client::run] waits before it returns once the connection is
+    /// over. Set when the client gives up for a reason that connecting again
+    /// right away would only run into again.
+    retry_delay: Option<Duration>,
 }
 
 impl Client<'static> {
@@ -112,6 +136,7 @@ impl Client<'static> {
             sender_outgoing,
             sender_shutdown,
             shutting_down: false,
+            retry_delay: None,
         }
     }
 
@@ -298,6 +323,13 @@ impl Client<'static> {
                 Ok(_) => {
                     // Try to shut down the stream. On errors, do nothing - just terminate this client (and open a new one).
                     let _ = arc_stream.shutdown(Shutdown::Both);
+                    // The caller connects again as soon as we return, so
+                    // wait here if the client asked for it - with the
+                    // connection already closed.
+                    let retry_delay = client.lock().await.retry_delay;
+                    if let Some(delay) = retry_delay {
+                        task::sleep(delay).await;
+                    }
                     return;
                 }
                 Err(e) => {
@@ -325,17 +357,52 @@ impl Client<'static> {
         if let Ok(line) = incoming_message {
             debug!("recv from {}: {}", self.pool.name, line);
             match serde_json::from_str(&line) {
-                Ok(msg) => {
-                    if let Err(e) = self.handle_message(msg) {
-                        warn!(
-                            "could not handle '{}' message (ignoring): {}",
-                            self.pool.name, e
-                        );
-                    }
-                }
+                Ok(msg) => self.handle_parsed_message(msg, &line),
                 Err(e) => {
-                    warn!("could not parse message: {} - msg={}", e, line);
+                    warn!("could not parse message: {} - msg={}", e, shortened(&line));
                 }
+            }
+        }
+    }
+
+    /// Hands a message to the stratum library.
+    ///
+    /// The library panics on a number of messages a pool is free to send us:
+    /// a merkle branch entry of the wrong length, a subscribe answer shaped
+    /// differently than it assumes, an extranonce1 of more than 32 bytes, a
+    /// hex field longer than it expects. The panics happen while the message
+    /// is being read, so they cannot be headed off by checking single fields,
+    /// and they would take down the task that handles the messages - the one
+    /// task that hands on the jobs and closes a connection that goes quiet or
+    /// grows too old. So we catch them here, which works because panics
+    /// unwind (nothing sets `panic = "abort"`), and give up on the connection
+    /// instead. No further line is handled with this client, so whatever the
+    /// library left behind half-done goes away with it, and the caller opens
+    /// a new connection once [Client::run] has waited a while.
+    ///
+    /// The overlong hex field only panics where arithmetic overflow is
+    /// checked, as it is in a debug build. Without the checks the subtraction
+    /// that works out its length wraps, and the library loops until the
+    /// process runs out of memory, which nothing here can catch.
+    fn handle_parsed_message(&mut self, msg: json_rpc::Message, line: &str) {
+        match catch_unwind(AssertUnwindSafe(|| self.handle_message(msg))) {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => warn!(
+                "could not handle '{}' message (ignoring): {}",
+                self.pool.name,
+                shortened(&e.to_string())
+            ),
+            Err(_) => {
+                error!(
+                    "A message from '{}' crashed the stratum message parser: giving up on the connection and waiting {}s before trying again. message={}",
+                    self.pool.name,
+                    CRASHING_MESSAGE_RETRY_DELAY_SECONDS,
+                    shortened(line),
+                );
+                self.retry_delay = Some(Duration::from_secs(CRASHING_MESSAGE_RETRY_DELAY_SECONDS));
+                self.shutdown();
+                // The lines that were queued behind this one go unhandled.
+                while self.receiver_incoming.try_recv().is_ok() {}
             }
         }
     }
@@ -575,7 +642,7 @@ impl<'a> IsClient<'a> for Client<'a> {
         &mut self,
         message: sv1_api::Message,
     ) -> Result<Option<json_rpc::Message>, Error<'a>> {
-        error!("{:?}", message);
+        error!("{}", shortened(&format!("{:?}", message)));
         Ok(None)
     }
 }
@@ -947,6 +1014,40 @@ mod tests {
             "a line we can not read is no reason to give up on the pool"
         );
         assert!(!h.client.shutting_down);
+    }
+
+    /// A message that makes the stratum library panic costs the client its
+    /// connection, but not the task that handles the messages. Nothing queued
+    /// behind the message is handled with this client any more, and
+    /// [Client::run] is asked to wait before the caller connects again: a pool
+    /// whose handshake crashes the library would crash it on every connection.
+    #[async_std::test]
+    async fn a_message_that_crashes_the_library_ends_the_connection() {
+        let mut h = harness();
+        h.client.status = ClientStatus::Configured;
+        h.client
+            .handle_message(message(SUBSCRIBE_RESPONSE))
+            .expect("a subscribe response should be handled");
+        // A job waits behind the message that crashes the library.
+        h.sender_incoming
+            .try_send(NOTIFY.to_string())
+            .expect("the incoming channel should take a line");
+
+        // The library insists on every entry of a merkle branch being 32 bytes
+        // long - by unwrapping.
+        let short_branch_entry = NOTIFY.replace(
+            "00112233445566778899aabbccddeeff0f1e2d3c4b5a69788796a5b4c3d2e1f0",
+            "00112233",
+        );
+        h.client.parse_message(Ok(short_branch_entry)).await;
+
+        assert!(h.client.shutting_down);
+        assert_eq!(h.client.retry_delay, Some(Duration::from_secs(30)));
+        assert!(
+            h.client.receiver_incoming.is_empty(),
+            "the job behind the message should not be handled"
+        );
+        assert!(h.job_receiver.is_empty());
     }
 
     #[async_std::test]

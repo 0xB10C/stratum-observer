@@ -52,12 +52,43 @@ fn start_client(pool: Pool) -> (task::JoinHandle<()>, Receiver<JobUpdate<'static
     (handle, job_receiver)
 }
 
+/// Waits for the client to hang up on the pool, then checks that `run` does
+/// not return right away: the caller in `main.rs` connects again as soon as
+/// it does, and for some reasons to give up on a pool that would only run
+/// into the same thing again. The test does not sit out the wait, it cancels
+/// the client instead.
+async fn hangs_up_and_waits(server: &FakePool, mut run: task::JoinHandle<()>) {
+    timeout(SOON, server.client_gone.recv())
+        .await
+        .expect("the client should hang up on the pool")
+        .expect("the channel should still be open");
+    assert!(
+        timeout(Duration::from_secs(1), &mut run).await.is_err(),
+        "the client should wait before handing the pool back to the caller"
+    );
+    run.cancel().await;
+}
+
 /// Waits for the client to give up on its connection and return, the way the
 /// caller in `main.rs` needs it to to open a new one.
 async fn run_returns(run: task::JoinHandle<()>) {
     timeout(SOON, run)
         .await
         .expect("the client should give up on the connection and return");
+}
+
+/// Asserts that no job is handed on, within the time one would be.
+async fn no_job(jobs: &Receiver<JobUpdate<'static>>) {
+    match timeout(Duration::from_secs(2), jobs.recv()).await {
+        Err(_) => {}
+        // The client gave up on the connection, so there is nobody left to
+        // send a job either.
+        Ok(Err(_)) => {}
+        Ok(Ok(job)) => panic!(
+            "no job should have been handed on, got job '{}' with an extranonce2 of {} bytes",
+            job.job.job_id, job.extranonce2_size
+        ),
+    }
 }
 
 /// Waits for the next request the client sends to the pool.
@@ -76,6 +107,48 @@ async fn next_job(jobs: &Receiver<JobUpdate<'static>>) -> JobUpdate<'static> {
         .await
         .expect("a job should arrive before the timeout")
         .expect("the job channel should still be open")
+}
+
+/// Collects the warnings and errors the client logs, so a test can check that
+/// a problem was reported and not just swallowed.
+mod log_capture {
+    use log::{LevelFilter, Log, Metadata, Record};
+    use std::sync::{Mutex, Once};
+
+    static MESSAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static LOGGER: Capture = Capture;
+    static START: Once = Once::new();
+
+    struct Capture;
+
+    impl Log for Capture {
+        fn enabled(&self, _: &Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &Record) {
+            if let Ok(mut messages) = MESSAGES.lock() {
+                messages.push(record.args().to_string());
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    /// Starts collecting. Every test that looks at the log calls this; only the
+    /// first call does anything, as a process has a single logger.
+    pub fn start() {
+        START.call_once(|| {
+            let _ = log::set_logger(&LOGGER);
+            log::set_max_level(LevelFilter::Warn);
+        });
+    }
+
+    /// Whether anything logged so far contains the given text.
+    pub fn logged(text: &str) -> bool {
+        MESSAGES
+            .lock()
+            .map(|messages| messages.iter().any(|message| message.contains(text)))
+            .unwrap_or(false)
+    }
 }
 
 #[async_std::test]
@@ -412,4 +485,185 @@ async fn the_last_line_of_a_pool_that_hangs_up_is_handed_on() {
         "the last line of the pool should have become a job"
     );
     run_returns(run).await;
+}
+
+/// The merkle branch of the job the fake pool sends.
+fn merkle_branch() -> Vec<String> {
+    fake_pool::MERKLE_BRANCH
+        .iter()
+        .map(|node| node.to_string())
+        .collect()
+}
+
+/// Runs a client against a pool that speaks stratum until it has handed on its
+/// first job, then sends it the given line. The client has to report the line
+/// and give up on the connection: the task that handles the messages is also
+/// the one that hands on the jobs and closes a connection that goes quiet, so
+/// a client that loses it is of no use to anybody. And as a pool that sends
+/// such a line may well send it again, the client waits before it hands the
+/// pool back to the caller.
+async fn a_line_the_client_can_not_handle(name: &str, line: &str) {
+    log_capture::start();
+    let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
+    // No max lifetime: nothing but the line itself can end this connection.
+    let (run, jobs) = start_client(pool(name, &server.address, None));
+    assert_eq!(next_job(&jobs).await.job.job_id, fake_pool::JOB_ID);
+
+    server.send(line).await;
+
+    hangs_up_and_waits(&server, run).await;
+    assert!(
+        log_capture::logged(&format!(
+            "A message from '{}' crashed the stratum message parser: giving up on the connection and waiting 30s",
+            name
+        )),
+        "the client should report the message it could not handle, and that it waits"
+    );
+}
+
+/// The library the client parses stratum with works out how many zeros it has
+/// to put in front of a hex field by subtracting its length from eight - on an
+/// unsigned number. In a build that checks for overflow, as a test build does,
+/// one field of one job that is longer than that panics.
+#[async_std::test]
+async fn a_job_with_an_overlong_version_does_not_kill_the_client() {
+    a_line_the_client_can_not_handle(
+        "Long Version",
+        &fake_pool::notify_with(&merkle_branch(), "210480000", "17031abe", "66bca309"),
+    )
+    .await;
+}
+
+#[async_std::test]
+async fn a_job_with_overlong_bits_does_not_kill_the_client() {
+    a_line_the_client_can_not_handle(
+        "Long Bits",
+        &fake_pool::notify_with(&merkle_branch(), "21048000", "17031abe0", "66bca309"),
+    )
+    .await;
+}
+
+#[async_std::test]
+async fn a_job_with_an_overlong_time_does_not_kill_the_client() {
+    a_line_the_client_can_not_handle(
+        "Long Time",
+        &fake_pool::notify_with(&merkle_branch(), "21048000", "17031abe", "66bca3090"),
+    )
+    .await;
+}
+
+#[async_std::test]
+async fn an_overlong_version_mask_does_not_kill_the_client() {
+    a_line_the_client_can_not_handle(
+        "Long Mask",
+        r#"{"id":null,"method":"mining.set_version_mask","params":["1fffe0000"]}"#,
+    )
+    .await;
+}
+
+/// A merkle branch holds hashes, and the library insists on all of them being
+/// 32 bytes long - by unwrapping.
+#[async_std::test]
+async fn a_job_with_a_short_merkle_branch_entry_does_not_kill_the_client() {
+    a_line_the_client_can_not_handle(
+        "Short Branch",
+        &fake_pool::notify_with(
+            &["00112233".to_string()],
+            "21048000",
+            "17031abe",
+            "66bca309",
+        ),
+    )
+    .await;
+}
+
+/// `mining.submit` is a message a miner sends, not one it gets, but the library
+/// reads every message it is handed before working out who it is for - and it
+/// reads the time and the nonce of a submit by unwrapping.
+#[async_std::test]
+async fn an_unsolicited_submit_with_a_negative_time_does_not_kill_the_client() {
+    a_line_the_client_can_not_handle(
+        "Odd Submit",
+        r#"{"id":77,"method":"mining.submit","params":["test.worker","6a1f2f3c","aabbccdd",-5,1]}"#,
+    )
+    .await;
+}
+
+#[async_std::test]
+async fn an_unsolicited_submit_with_a_fractional_nonce_does_not_kill_the_client() {
+    a_line_the_client_can_not_handle(
+        "Fractional Submit",
+        r#"{"id":78,"method":"mining.submit","params":["test.worker","6a1f2f3c","aabbccdd",1,1.5]}"#,
+    )
+    .await;
+}
+
+/// The same for the number of bits a miner may roll the version by, which a
+/// pool has no business sending us at all.
+#[async_std::test]
+async fn an_unsolicited_configure_with_a_negative_bit_count_does_not_kill_the_client() {
+    a_line_the_client_can_not_handle(
+        "Odd Configure",
+        concat!(
+            r#"{"id":79,"method":"mining.configure","params":[["version-rolling"],"#,
+            r#"{"version-rolling.mask":"1fffe000","version-rolling.min-bit-count":-5}]}"#
+        ),
+    )
+    .await;
+}
+
+/// The answer to a subscribe holds a list of subscriptions, and the library
+/// takes every entry of that list for a list of its own - by unwrapping.
+#[async_std::test]
+async fn a_subscribe_answer_the_client_can_not_read_does_not_kill_it() {
+    log_capture::start();
+    let name = "Odd Subscribe";
+    let server = FakePool::start(Behaviour::SubscribeResult(
+        r#"[["x"],"f11f9113",4]"#.to_string(),
+    ))
+    .await;
+    // No max lifetime: nothing but the answer itself can end this connection.
+    let (run, jobs) = start_client(pool(name, &server.address, None));
+
+    hangs_up_and_waits(&server, run).await;
+    no_job(&jobs).await;
+    assert!(
+        log_capture::logged(&format!("A message from '{}' crashed", name)),
+        "the client should report the answer it could not read"
+    );
+}
+
+/// A client that gave up on a connection is of no use if the caller can not
+/// open a new one, which is all `main` does once `run` has returned.
+#[async_std::test]
+async fn the_caller_gets_a_job_on_the_connection_after_a_crashing_message() {
+    let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
+    let pool = pool("Second Chance", &server.address, None);
+    let (job_sender, jobs) = unbounded();
+
+    let run = task::spawn({
+        let pool = pool.clone();
+        let job_sender = job_sender.clone();
+        async move { Client::run(&pool, job_sender).await }
+    });
+    assert_eq!(next_job(&jobs).await.job.job_id, fake_pool::JOB_ID);
+    server
+        .send(&fake_pool::notify_with(
+            &merkle_branch(),
+            "210480000",
+            "17031abe",
+            "66bca309",
+        ))
+        .await;
+    hangs_up_and_waits(&server, run).await;
+
+    // The caller tries again, as the loop in main.rs does once the wait is
+    // over.
+    let run = task::spawn(async move { Client::run(&pool, job_sender).await });
+    assert_eq!(
+        next_job(&jobs).await.job.job_id,
+        fake_pool::JOB_ID,
+        "the new connection should get its own job"
+    );
+    run.cancel().await;
 }
