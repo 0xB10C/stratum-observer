@@ -9,6 +9,13 @@ use serde::{Deserialize, Serialize};
 use sv1_api::server_to_client;
 use sv1_api::utils::Extranonce;
 
+/// The largest extranonce2, in bytes, we put a coinbase together with. The
+/// input script of a coinbase holds at most 100 bytes, which the block height,
+/// both extranonces and the tag of the pool share, and pools ask for four or
+/// eight bytes. 32 bytes is far more than any pool asks for, and the library
+/// we read stratum with caps the extranonce1 at 32 bytes too.
+const MAX_EXTRANONCE2_SIZE: usize = 32;
+
 #[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct Pool {
     //id: u32,
@@ -54,17 +61,25 @@ impl From<JobUpdate<'_>> for NewJobUpdate {
                 .iter()
                 .map(|branch| branch.as_ref().to_vec())
                 .collect(),
-            header_version: o.job.version.0 as i64,
-            header_bits: o.job.bits.0 as i64,
-            header_time: o.job.time.0 as i64,
+            header_version: i64::from(o.job.version.0),
+            header_bits: i64::from(o.job.bits.0),
+            header_time: i64::from(o.job.time.0),
             header_prev_hash: o.prev_block_hash().to_string(),
             extranonce1: o.extranonce1.as_ref().to_vec(),
-            extranonce2_size: o.extranonce2_size as i32,
+            // A size that does not fit the column is recorded as a zero
+            // rather than as a truncated or negative size. coinbase_info()
+            // rejects a size that large, so the tag next to it says what was
+            // wrong.
+            extranonce2_size: i32::try_from(o.extranonce2_size).unwrap_or(0),
             clean_jobs: o.job.clean_jobs,
             coinbase_raw: coinbase_info.raw,
-            coinbase_value: coinbase_info.value_sum as i64,
+            // coinbase_info() rejects a coinbase that pays out more than
+            // every bitcoin that can exist, which is far less than the column
+            // holds.
+            coinbase_value: i64::try_from(coinbase_info.value_sum)
+                .expect("coinbase_info() keeps the sum at or below all bitcoin that can exist"),
             coinbase_tag: coinbase_info.tag,
-            coinbase_height: coinbase_info.height as i64,
+            coinbase_height: i64::from(coinbase_info.height),
             coinbase_output_count: coinbase_info.output_count,
         }
     }
@@ -179,6 +194,20 @@ impl JobUpdate<'_> {
     }
 
     pub fn coinbase_info(&self) -> CoinbaseInfo {
+        // The extranonce2 size comes from the pool, and assembling the
+        // coinbase asks for that many filler bytes, so a size no pool uses is
+        // rejected before anything is built.
+        if self.extranonce2_size > MAX_EXTRANONCE2_SIZE {
+            warn!(
+                "the pool handed out an extranonce2 size larger than {} bytes: extranonce2size={}",
+                MAX_EXTRANONCE2_SIZE, self.extranonce2_size,
+            );
+            return CoinbaseInfo::rejected(
+                &format!("extranonce2 size {} is too large", self.extranonce2_size),
+                Vec::new(),
+            );
+        }
+
         let raw_coinbase = self.raw_coinbase();
         match self.coinbase() {
             Ok(coinbase) => {
@@ -234,7 +263,11 @@ impl JobUpdate<'_> {
                     height: bip34_coinbase_block_height(&coinbase_script_sig).unwrap_or_default(),
                     tag: extract_coinbase_string(coinbase_script_sig),
                     value_sum,
-                    output_count: coinbase.output.len() as i32,
+                    // Every output takes at least nine bytes, so more outputs
+                    // than the column holds would take a coinbase of more than
+                    // 19 gigabytes.
+                    output_count: i32::try_from(coinbase.output.len())
+                        .expect("a coinbase below 19 gigabytes has fewer outputs than fit an i32"),
                     raw: raw_coinbase,
                 }
             }
@@ -435,6 +468,89 @@ mod test {
             "the stored tag should say what went wrong, got {:?}",
             row.coinbase_tag
         );
+    }
+
+    #[test]
+    fn test_extranonce2_size_up_to_the_limit_is_assembled() {
+        let mut job = real_block_job();
+        let base_len = job.raw_coinbase().len() - EXTRANONCE2_SIZE;
+        job.extranonce2_size = MAX_EXTRANONCE2_SIZE;
+
+        // The filler no longer matches the length the input script claims,
+        // but a size up to the limit is still put together.
+        let info = job.coinbase_info();
+        assert_eq!(info.raw.len(), base_len + MAX_EXTRANONCE2_SIZE);
+        let row = NewJobUpdate::from(job);
+        assert_eq!(row.extranonce2_size, MAX_EXTRANONCE2_SIZE as i32);
+    }
+
+    #[test]
+    fn test_extranonce2_size_above_the_limit_is_rejected() {
+        // The first size is just above the limit. The second one still fits
+        // the column, but would make us assemble a coinbase of two gigabytes.
+        for size in [MAX_EXTRANONCE2_SIZE + 1, i32::MAX as usize] {
+            let mut job = real_block_job();
+            job.extranonce2_size = size;
+
+            let info = job.coinbase_info();
+            assert_eq!(info.value_sum, 0);
+            assert_eq!(info.height, 0);
+            assert_eq!(info.output_count, 0);
+            assert!(info.raw.is_empty());
+            assert!(
+                info.tag.starts_with("failed to deserialize coinbase:")
+                    && info.tag.contains("extranonce2"),
+                "the tag should say what went wrong, got {:?}",
+                info.tag
+            );
+
+            // The size itself fits the column, so it is recorded as it is.
+            let row = NewJobUpdate::from(job);
+            assert_eq!(row.extranonce2_size as usize, size);
+            assert!(row.coinbase_raw.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_extranonce2_size_that_does_not_fit_the_column() {
+        // The first size is one more than the column holds, so casting it
+        // would store a negative size. The second one is the largest size
+        // there is.
+        for size in [i32::MAX as usize + 1, usize::MAX] {
+            let mut job = real_block_job();
+            job.extranonce2_size = size;
+
+            // Such a size is not usable, so the coinbase is rejected rather
+            // than assembled from gigabytes of filler bytes.
+            let info = job.coinbase_info();
+            assert_eq!(info.value_sum, 0);
+            assert_eq!(info.height, 0);
+            assert_eq!(info.output_count, 0);
+            assert!(info.raw.is_empty());
+            assert!(
+                info.tag.starts_with("failed to deserialize coinbase:")
+                    && info.tag.contains("extranonce2"),
+                "the tag should say what went wrong, got {:?}",
+                info.tag
+            );
+
+            let row = NewJobUpdate::from(job);
+            assert_eq!(
+                row.extranonce2_size, 0,
+                "a size of {} must not be stored as {}",
+                size, row.extranonce2_size
+            );
+            assert_eq!(row.coinbase_value, 0);
+            assert_eq!(row.coinbase_height, 0);
+            assert_eq!(row.coinbase_output_count, 0);
+            assert!(row.coinbase_raw.is_empty());
+            assert!(
+                row.coinbase_tag
+                    .starts_with("failed to deserialize coinbase:"),
+                "the stored tag should say what went wrong, got {:?}",
+                row.coinbase_tag
+            );
+        }
     }
 
     #[test]
