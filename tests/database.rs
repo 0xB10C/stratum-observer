@@ -205,6 +205,29 @@ async fn test_jobs_are_written_to_the_database() {
     );
 }
 
+/// The advisory lock the tests take while they change the table they share.
+/// Any number does, as long as every test here picks the same one; these
+/// bytes spell out "TESTDDL".
+const TABLE_CHANGE_LOCK_KEY: i64 = 0x0054_4553_5444_444c;
+
+/// Runs a statement that changes the table the tests share, or who may write
+/// it, with the tests taking turns. PostgreSQL refuses two changes of the same
+/// table at the same time with "tuple concurrently updated", and the tests run
+/// next to each other, so without taking turns they fail over each other's
+/// changes every now and then.
+fn change_table(conn: &mut PgConnection, statement: &str) -> QueryResult<usize> {
+    diesel::sql_query("SELECT pg_advisory_lock($1)")
+        .bind::<diesel::sql_types::BigInt, _>(TABLE_CHANGE_LOCK_KEY)
+        .execute(conn)
+        .expect("taking the lock for a change of the table should work");
+    let changed = diesel::sql_query(statement).execute(conn);
+    diesel::sql_query("SELECT pg_advisory_unlock($1)")
+        .bind::<diesel::sql_types::BigInt, _>(TABLE_CHANGE_LOCK_KEY)
+        .execute(conn)
+        .expect("giving the lock for a change of the table back should work");
+    changed
+}
+
 /// A check constraint the jobs of one pool do not pass, so the database
 /// refuses exactly those rows the way it refuses a row that is already there
 /// or one that holds a value a column does not allow. The rows of the tests
@@ -218,21 +241,22 @@ impl RefusingConstraint {
         let name = unique_name("refuse").replace('-', "_");
         // NOT VALID, so adding it does not read the rows already in the table.
         // New rows are checked either way.
-        diesel::sql_query(format!(
-            "ALTER TABLE job_updates ADD CONSTRAINT {name} \
-             CHECK (pool <> '{pool_name}') NOT VALID"
-        ))
-        .execute(conn)
+        change_table(
+            conn,
+            &format!(
+                "ALTER TABLE job_updates ADD CONSTRAINT {name} \
+                 CHECK (pool <> '{pool_name}') NOT VALID"
+            ),
+        )
         .expect("adding the check constraint should work");
         RefusingConstraint { name }
     }
 
     fn remove(self, conn: &mut PgConnection) {
-        let _ = diesel::sql_query(format!(
-            "ALTER TABLE job_updates DROP CONSTRAINT {}",
-            self.name
-        ))
-        .execute(conn);
+        let _ = change_table(
+            conn,
+            &format!("ALTER TABLE job_updates DROP CONSTRAINT {}", self.name),
+        );
     }
 }
 
