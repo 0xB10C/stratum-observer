@@ -41,6 +41,17 @@ fn run_client(pool: Pool) -> Receiver<JobUpdate<'static>> {
     job_receiver
 }
 
+/// Starts a client against the given pool in the background. Hands back the
+/// task it runs in, so a test can wait for `run` to return, and the end of the
+/// channel the jobs arrive on.
+fn start_client(pool: Pool) -> (task::JoinHandle<()>, Receiver<JobUpdate<'static>>) {
+    let (job_sender, job_receiver) = unbounded();
+    let handle = task::spawn(async move {
+        Client::run(&pool, job_sender).await;
+    });
+    (handle, job_receiver)
+}
+
 /// Waits for the next request the client sends to the pool.
 async fn next_request(server: &FakePool) -> json_rpc::StandardRequest {
     let line = timeout(SOON, server.requests.recv())
@@ -331,4 +342,35 @@ async fn the_client_returns_on_an_endpoint_it_can_not_resolve() {
     timeout(SOON, Client::run(&pool, job_sender))
         .await
         .expect("the client should return so that the caller can try again");
+}
+
+/// A job with a long merkle branch is a few kilobytes of JSON, and a pool is
+/// free to send one. A long but real job has to be handed on like any other -
+/// a client that refused those would lose the jobs of whole pools.
+#[async_std::test]
+async fn a_long_but_real_job_is_handed_on() {
+    let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
+    // No max lifetime: nothing but the long line can end this run.
+    let (run, jobs) = start_client(pool("Long Job", &server.address, None));
+    assert_eq!(next_job(&jobs).await.job.merkle_branch.len(), 2);
+
+    // A hundred nodes of 32 bytes make about seven kilobytes of JSON, many
+    // times the job of the handshake.
+    const NODES: usize = 100;
+    let branch: Vec<String> = (0..NODES).map(|node| format!("{:064x}", node)).collect();
+    let line = fake_pool::notify_with(&branch, "21048000", "17031abe", "66bca309");
+    assert!(
+        (4_000..60_000).contains(&line.len()),
+        "the job should be a few kilobytes long, is {} bytes",
+        line.len()
+    );
+    server.send(&line).await;
+
+    let job = next_job(&jobs).await;
+    assert_eq!(
+        job.job.merkle_branch.len(),
+        NODES,
+        "the long job should be handed on with its whole merkle branch"
+    );
+    drop(run);
 }
