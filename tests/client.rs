@@ -52,6 +52,23 @@ fn start_client(pool: Pool) -> (task::JoinHandle<()>, Receiver<JobUpdate<'static
     (handle, job_receiver)
 }
 
+/// Waits for the client to hang up on the pool, then checks that `run` does
+/// not return right away: the caller in `main.rs` connects again as soon as
+/// it does, and for some reasons to give up on a pool that would only run
+/// into the same thing again. The test does not sit out the wait, it cancels
+/// the client instead.
+async fn hangs_up_and_waits(server: &FakePool, mut run: task::JoinHandle<()>) {
+    timeout(SOON, server.client_gone.recv())
+        .await
+        .expect("the client should hang up on the pool")
+        .expect("the channel should still be open");
+    assert!(
+        timeout(Duration::from_secs(1), &mut run).await.is_err(),
+        "the client should wait before handing the pool back to the caller"
+    );
+    run.cancel().await;
+}
+
 /// Waits for the client to give up on its connection and return, the way the
 /// caller in `main.rs` needs it to to open a new one.
 async fn run_returns(run: task::JoinHandle<()>) {
@@ -76,6 +93,48 @@ async fn next_job(jobs: &Receiver<JobUpdate<'static>>) -> JobUpdate<'static> {
         .await
         .expect("a job should arrive before the timeout")
         .expect("the job channel should still be open")
+}
+
+/// Collects the warnings and errors the client logs, so a test can check that
+/// a problem was reported and not just swallowed.
+mod log_capture {
+    use log::{LevelFilter, Log, Metadata, Record};
+    use std::sync::{Mutex, Once};
+
+    static MESSAGES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static LOGGER: Capture = Capture;
+    static START: Once = Once::new();
+
+    struct Capture;
+
+    impl Log for Capture {
+        fn enabled(&self, _: &Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &Record) {
+            if let Ok(mut messages) = MESSAGES.lock() {
+                messages.push(record.args().to_string());
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    /// Starts collecting. Every test that looks at the log calls this; only the
+    /// first call does anything, as a process has a single logger.
+    pub fn start() {
+        START.call_once(|| {
+            let _ = log::set_logger(&LOGGER);
+            log::set_max_level(LevelFilter::Warn);
+        });
+    }
+
+    /// Whether anything logged so far contains the given text.
+    pub fn logged(text: &str) -> bool {
+        MESSAGES
+            .lock()
+            .map(|messages| messages.iter().any(|message| message.contains(text)))
+            .unwrap_or(false)
+    }
 }
 
 #[async_std::test]
@@ -167,6 +226,68 @@ async fn the_client_configures_subscribes_and_authorizes() {
         subscribe.id,
         authorize.id
     );
+}
+
+/// The methods of everything the client has sent to the pool so far.
+fn requests_so_far(server: &FakePool) -> Vec<String> {
+    let mut methods = vec![];
+    while let Ok(line) = server.requests.try_recv() {
+        let request: json_rpc::StandardRequest = serde_json::from_str(&line).unwrap_or_else(|e| {
+            panic!("the client should send stratum requests: {} - {}", e, line)
+        });
+        methods.push(request.method);
+    }
+    methods
+}
+
+/// A pool that does not answer the subscribe used to be asked again every
+/// second, for as long as the connection was open. Asking once is enough:
+/// without an answer there is nothing to observe, so the client gives up on
+/// the connection and lets the caller open a new one - after a while, as the
+/// pool is not likely to answer the next connection right away either.
+#[async_std::test]
+async fn a_pool_that_does_not_answer_the_subscribe_is_only_asked_once() {
+    log_capture::start();
+    let name = "Silent Subscribe";
+    let server = FakePool::start(Behaviour::NeverAnswerSubscribe).await;
+    // No max lifetime: only the unanswered subscribe can end this connection.
+    let (run, _jobs) = start_client(pool(name, &server.address, None));
+
+    task::sleep(Duration::from_secs(4)).await;
+    let methods = requests_so_far(&server);
+    assert_eq!(
+        methods
+            .iter()
+            .filter(|method| *method == "mining.subscribe")
+            .count(),
+        1,
+        "the pool should have been asked to subscribe once, got {:?}",
+        methods
+    );
+
+    hangs_up_and_waits(&server, run).await;
+    assert!(
+        log_capture::logged(&format!(
+            "Pool '{}' did not answer our subscribe within 10s: giving up on the connection and waiting 50s",
+            name
+        )),
+        "the client should report the subscribe that went unanswered, and that it waits"
+    );
+}
+
+/// A pool may answer the subscribe before the configure, or both at once. The
+/// answer to the configure sets the status the library keeps back to
+/// configured, so a client that waited for the status to say subscribed could
+/// miss the answer to its subscribe and give up on a pool that works.
+#[async_std::test]
+async fn a_pool_that_answers_the_subscribe_first_still_gets_a_job_through() {
+    let server = FakePool::start(Behaviour::AnswerSubscribeFirst).await;
+    let (run, jobs) = start_client(pool("Hasty Pool", &server.address, None));
+
+    let job = next_job(&jobs).await;
+    assert_eq!(job.job.job_id, fake_pool::JOB_ID);
+    assert_eq!(encode_hex(job.extranonce1.as_ref()), fake_pool::EXTRANONCE1);
+    run.cancel().await;
 }
 
 /// `mining.configure` is optional, so a pool may not answer it at all. The
