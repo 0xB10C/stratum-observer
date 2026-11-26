@@ -424,6 +424,114 @@ async fn test_a_read_only_database_does_not_drop_every_job() {
     wait_for_rows(&mut conn, &after_pool, 1).await;
 }
 
+/// The same database URL with another role as the user.
+fn url_with_user(db_url: &str, user: &str) -> String {
+    let (scheme, rest) = db_url
+        .split_once("://")
+        .expect("the database URL should name a scheme");
+    let host = match rest.split_once('@') {
+        Some((_, host)) => host,
+        None => rest,
+    };
+    format!("{}://{}@{}", scheme, user, host)
+}
+
+/// A role of its own for one test, so a privilege taken away from it does not
+/// touch the connections of the tests running next to it. It may do what the
+/// role of the tool does: write the jobs and run the migrations.
+struct TestRole {
+    name: String,
+}
+
+impl TestRole {
+    fn create(conn: &mut PgConnection) -> TestRole {
+        let name = unique_name("role").replace('-', "_");
+        for statement in [
+            format!("CREATE ROLE {name} LOGIN"),
+            format!("GRANT ALL ON SCHEMA public TO {name}"),
+            format!("GRANT ALL ON ALL TABLES IN SCHEMA public TO {name}"),
+            format!("GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO {name}"),
+        ] {
+            change_table(conn, &statement)
+                .unwrap_or_else(|e| panic!("'{}' should work: {}", statement, e));
+        }
+        TestRole { name }
+    }
+
+    fn remove(self, conn: &mut PgConnection) {
+        for statement in [
+            format!(
+                "REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM {}",
+                self.name
+            ),
+            format!(
+                "REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {}",
+                self.name
+            ),
+            format!("REVOKE ALL ON SCHEMA public FROM {}", self.name),
+            format!("DROP ROLE {}", self.name),
+        ] {
+            let _ = change_table(conn, &statement);
+        }
+    }
+}
+
+/// Not being allowed to write is not a problem with the job either: the tool
+/// used to drop every single job for as long as the permission was gone, while
+/// the operator saw one line in the log per job and nothing else. The jobs are
+/// kept and written once writing is allowed again, as long as that is within
+/// about `DISCARD_BACKLOG_AFTER_ATTEMPTS` retry delays; after that they are
+/// thrown away like the jobs waiting for a database that cannot be reached.
+#[async_std::test]
+async fn test_a_revoked_permission_does_not_drop_every_job() {
+    let db_url = match test_database_url() {
+        Some(url) => url,
+        None => return,
+    };
+    let mut conn = connect(&db_url);
+    let role = TestRole::create(&mut conn);
+    let pool = unique_name("pool");
+    let after_pool = unique_name("pool");
+    change_table(
+        &mut conn,
+        &format!("REVOKE INSERT ON job_updates FROM {}", role.name),
+    )
+    .expect("taking the insert permission away should work");
+
+    let (sender, receiver) = async_channel::unbounded();
+    for _ in 0..3 {
+        sender.send(real_block_job(&pool)).await.unwrap();
+    }
+    let url = url_with_user(&db_url, &role.name);
+    task::spawn(async move { db_writer_task(receiver, &url, SLOW_RETRY_DELAY).await });
+
+    // Opening the connection and running the migrations still works, only the
+    // job cannot be written. The jobs are kept all the same.
+    assert_jobs_keep_waiting(&sender, 2).await;
+    assert!(
+        rows_of_pool(&mut conn, &pool).is_empty(),
+        "nothing can be written while writing is not allowed"
+    );
+
+    // Writing is allowed again.
+    change_table(
+        &mut conn,
+        &format!("GRANT INSERT ON job_updates TO {}", role.name),
+    )
+    .expect("giving the insert permission back should work");
+    sender.send(real_block_job(&after_pool)).await.unwrap();
+
+    let rows = wait_for_rows(&mut conn, &pool, 3).await;
+    assert_eq!(
+        rows.len(),
+        3,
+        "every job that waited should be written once writing is allowed again"
+    );
+    wait_for_rows(&mut conn, &after_pool, 1).await;
+
+    role.remove(&mut conn);
+}
+
 /// Cuts the connections of everything that calls itself by the given
 /// application name, the way a restart of the database or a firewall does.
 /// Returns how many connections were cut.
