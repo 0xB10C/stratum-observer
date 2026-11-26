@@ -16,6 +16,15 @@ use tungstenite::stream::MaybeTlsStream;
 const WAIT: Duration = Duration::from_secs(5);
 /// How long a test waits to be sure that nothing else arrives.
 const QUIET: Duration = Duration::from_millis(250);
+/// How much a server has to send to a client that does not read before the
+/// sending blocks. The send and receive buffers of a loopback connection hold
+/// a few megabytes, so it takes more than that. On Linux, the receive buffer
+/// of a client that does not read stays small, but the send buffer of the
+/// server grows up to the largest size in net.ipv4.tcp_wmem, 4 MiB unless
+/// set otherwise. The tests leave the sizes of the buffers alone, so on a
+/// machine where the send buffer may grow past this size, the test that
+/// needs the sending to block passes without showing anything.
+const ENOUGH_TO_BLOCK: usize = 12 * 1024 * 1024;
 
 /// A websocket client. It reads the messages on a thread of its own, because
 /// reading from a websocket blocks, and hands them to the test through a
@@ -174,6 +183,76 @@ async fn connect_subscribed(addr: SocketAddr) -> TestClient {
         "a new client should get the jobs the server knows"
     );
     client
+}
+
+/// A websocket client that reads only when the test tells it to, one message
+/// per [`SlowClient::read_more`]. While it does not read, the server's sends
+/// pile up in the buffers of the connection and block once those are full.
+struct SlowClient {
+    messages: async_channel::Receiver<String>,
+    /// The client reads one message per value sent here.
+    credits: async_channel::Sender<()>,
+    /// A second handle on the TCP connection, so the test can hang up.
+    connection: TcpStream,
+}
+
+impl SlowClient {
+    async fn connect(addr: SocketAddr) -> SlowClient {
+        let (message_sender, messages) = async_channel::unbounded();
+        let (credits, credit_receiver) = async_channel::unbounded::<()>();
+        let (connection_sender, connection_receiver) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let (mut websocket, _) = match tungstenite::connect(format!("ws://{}", addr)) {
+                Ok(c) => c,
+                Err(e) => panic!("the client should be able to connect to {}: {}", addr, e),
+            };
+            let connection = match websocket.get_ref() {
+                MaybeTlsStream::Plain(stream) => stream
+                    .try_clone()
+                    .expect("a second handle on the connection"),
+                _ => panic!("the test connects without TLS"),
+            };
+            if connection_sender.send_blocking(connection).is_err() {
+                return;
+            }
+            // Only read when the test allows it, so that the test decides
+            // when the client falls behind and when it catches up again.
+            while credit_receiver.recv_blocking().is_ok() {
+                match websocket.read() {
+                    Ok(tungstenite::Message::Text(msg)) => {
+                        if message_sender.send_blocking(msg).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(_) => continue,
+                    Err(_) => return,
+                }
+            }
+        });
+        let connection = timeout(WAIT, connection_receiver.recv())
+            .await
+            .expect("connecting should not take long")
+            .expect("the client thread should hand over the connection");
+        SlowClient {
+            messages,
+            credits,
+            connection,
+        }
+    }
+
+    /// Lets the client read `count` more messages.
+    async fn read_more(&self, count: usize) {
+        for _ in 0..count {
+            self.credits
+                .send(())
+                .await
+                .expect("the client should still be reading");
+        }
+    }
+
+    fn hang_up(self) {
+        let _ = self.connection.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 #[async_std::test]
@@ -553,6 +632,47 @@ async fn test_a_client_is_told_that_the_server_is_done() {
         "closed",
         "the server should close the websocket instead of letting the connection go"
     );
+}
+
+/// A client that opens a websocket and then stops reading used to stop the
+/// whole server: the jobs it was sent piled up in the connection, the sending
+/// blocked, and the lock on the recent jobs it held while sending kept the
+/// server from reading any new job.
+#[async_std::test]
+async fn test_a_client_that_stops_reading_does_not_stop_the_jobs() {
+    let (addr, sender) = start_server();
+
+    // The server has to know jobs before the client connects, because those
+    // are what it sends right away. There have to be enough of them to fill
+    // up the connection of a client that does not read.
+    let big_pools: Vec<String> = (0..6).map(|i| unique_name(&format!("big-{}", i))).collect();
+    for pool in &big_pools {
+        sender
+            .send(big_block_job(pool, ENOUGH_TO_BLOCK / big_pools.len()))
+            .await
+            .unwrap();
+    }
+    assert_jobs_drain(&sender).await;
+
+    // The client opens the websocket, reads one of the jobs it gets right
+    // away and then stops reading.
+    let client = SlowClient::connect(addr).await;
+    client.read_more(1).await;
+    timeout(WAIT, client.messages.recv())
+        .await
+        .expect("the client should get the jobs the server knows")
+        .expect("the client should still be connected");
+    // Give the server the time to run into the full connection.
+    task::sleep(Duration::from_millis(500)).await;
+
+    // The jobs coming in still reach the server.
+    let pool = unique_name("pool");
+    for _ in 0..5 {
+        sender.send(real_block_job(&pool)).await.unwrap();
+    }
+    assert_jobs_drain(&sender).await;
+
+    client.hang_up();
 }
 
 /// Connections that only take up a TCP socket and never say anything used to

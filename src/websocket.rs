@@ -242,18 +242,19 @@ fn serve_client(
         jobs.receiver_count()
     );
 
-    // Send the recent jobs when the websocket is opened. The lock is held
-    // while sending, so a client that stops reading holds up the task that
-    // reads the jobs, which needs the lock for every job, until a send times
-    // out, and one that keeps reading, however slowly, for as long as it
-    // likes.
-    {
+    // Send the recent jobs when the websocket is opened. Sending blocks, so
+    // the jobs are copied out of the map and the lock is let go of first: the
+    // task that reads the jobs needs the lock for every job it gets, and a
+    // client that keeps reading, however slowly, would hold it up for as long
+    // as it likes, one that stops reading until a send times out.
+    let recent_jobs_snapshot: Vec<JobUpdate> = {
         let recent_jobs_ = task::block_on(recent_jobs.read());
-        for job in recent_jobs_.values() {
-            if !send_job(&mut websocket, job) {
-                close_websocket(&mut websocket);
-                return;
-            }
+        recent_jobs_.values().cloned().collect()
+    };
+    for job in &recent_jobs_snapshot {
+        if !send_job(&mut websocket, job) {
+            close_websocket(&mut websocket);
+            return;
         }
     }
 

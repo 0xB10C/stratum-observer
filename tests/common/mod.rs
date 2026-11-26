@@ -110,6 +110,32 @@ pub fn real_block_job(pool_name: &str) -> JobUpdate<'static> {
     job
 }
 
+/// A job like [`real_block_job`], but with a long merkle branch, so that the
+/// JSON a client gets is roughly `size` bytes. Tests use it to fill up the
+/// buffers of a connection whose client does not read.
+pub fn big_block_job(pool_name: &str, size: usize) -> JobUpdate<'static> {
+    // Every node of the merkle branch is 32 bytes, which take 64 characters
+    // plus the quotes and the comma in the JSON.
+    const BYTES_PER_NODE: usize = 67;
+    let nodes = (size / BYTES_PER_NODE).max(1);
+    let branch: Vec<String> = (0..nodes).map(|node| format!("{:064x}", node)).collect();
+    let notify = format!(
+        r#"{{"id":null,"method":"mining.notify","params":["6a1f2f3c","{}","{}","{}",["{}"],"{:08x}","{:08x}","{:08x}",true]}}"#,
+        PREV_HASH_STRATUM,
+        COINBASE_1,
+        COINBASE_2,
+        branch.join("\",\""),
+        HEADER_VERSION,
+        HEADER_BITS,
+        HEADER_TIME,
+    );
+    let mut job =
+        job_update_from_notify(test_pool(pool_name), &notify, EXTRANONCE1, EXTRANONCE2_SIZE);
+    job.timestamp = DateTime::from_timestamp(HEADER_TIME as i64, 0).unwrap();
+    job.time_connected = DateTime::from_timestamp(HEADER_TIME as i64 - 60, 0).unwrap();
+    job
+}
+
 /// A name no other test uses, so tests can run next to each other.
 pub fn unique_name(prefix: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
