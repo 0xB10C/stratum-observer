@@ -7,7 +7,7 @@ use async_std::task;
 use common::*;
 use serde_json::Value;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use stratum_observer::types::{JobUpdate, JobUpdateJson};
 use stratum_observer::websocket::{websocket_sender_task, websocket_sender_task_with_listener};
 use tungstenite::stream::MaybeTlsStream;
@@ -383,30 +383,51 @@ async fn test_an_address_in_use_is_reported() {
 #[async_std::test]
 async fn test_the_server_listens_on_the_address_it_is_given() {
     // A port the operating system has just handed out is free, so the server
-    // can take it over.
-    let addr = {
-        let free = TcpListener::bind("127.0.0.1:0").expect("binding a free port should work");
-        free.local_addr().expect("the port that was picked")
-    };
-    let pool = unique_name("pool");
-    let (sender, receiver) = async_channel::unbounded();
-    sender.send(real_block_job(&pool)).await.unwrap();
-    let mut server = task::spawn(async move {
-        websocket_sender_task(receiver, &addr.to_string())
-            .await
-            .expect("a free address should work")
-    });
+    // can take it over. Something else on the machine can grab it in between,
+    // which is not what this test is about, so try again with another port
+    // when that happens.
+    let mut attempts_left = 5;
+    let (addr, pool, mut server) = loop {
+        attempts_left -= 1;
+        let addr = {
+            let free = TcpListener::bind("127.0.0.1:0").expect("binding a free port should work");
+            free.local_addr().expect("the port that was picked")
+        };
+        let pool = unique_name("pool");
+        let (sender, receiver) = async_channel::unbounded();
+        sender.send(real_block_job(&pool)).await.unwrap();
+        let mut server =
+            task::spawn(async move { websocket_sender_task(receiver, &addr.to_string()).await });
 
-    // Binding happens in the task, so the address takes a moment to answer.
-    let start = std::time::Instant::now();
-    while TcpStream::connect(addr).is_err() {
+        // Binding happens in the task, so the address takes a moment to answer.
+        let start = Instant::now();
+        let mut listening = false;
+        while start.elapsed() < WAIT {
+            if TcpStream::connect(addr).is_ok() {
+                listening = true;
+                break;
+            }
+            // The task only returns when it could not use the address, which
+            // means we lost the port to somebody else.
+            if let Ok(result) = timeout(Duration::from_millis(20), &mut server).await {
+                let e = result.expect_err("the task only returns on an error");
+                assert_eq!(
+                    e.kind(),
+                    std::io::ErrorKind::AddrInUse,
+                    "a port we were just given should only fail by being taken: {}",
+                    e
+                );
+                break;
+            }
+        }
+        if listening {
+            break (addr, pool, server);
+        }
         assert!(
-            start.elapsed() < WAIT,
-            "the server should listen on {}",
-            addr
+            attempts_left > 0,
+            "the server never got a port it could listen on"
         );
-        task::sleep(Duration::from_millis(20)).await;
-    }
+    };
 
     let snapshot = wait_until_known(addr, &pool).await;
     assert!(
