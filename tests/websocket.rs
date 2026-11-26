@@ -25,8 +25,10 @@ const QUIET: Duration = Duration::from_millis(250);
 /// of a client that does not read stays small, but the send buffer of the
 /// server grows up to the largest size in net.ipv4.tcp_wmem, 4 MiB unless
 /// set otherwise. The tests leave the sizes of the buffers alone, so on a
-/// machine where the send buffer may grow past this size, the test that
-/// needs the sending to block passes without showing anything.
+/// machine where the send buffer may grow past this size, the tests that
+/// need the sending to block do not show what they are about: some of them
+/// pass without showing anything, and the one that needs a client to fall
+/// behind twice fails.
 const ENOUGH_TO_BLOCK: usize = 12 * 1024 * 1024;
 
 /// A websocket client. It reads the messages on a thread of its own, because
@@ -487,35 +489,48 @@ async fn test_a_client_connecting_while_jobs_come_in_gets_each_job_once() {
             "a client should get nothing after the last job, got {:?}",
             later
         );
-        // Every client gets the job that was known before any of them
-        // connected, as one of the jobs a new client gets.
-        let warmups = jobs
-            .iter()
-            .filter(|job| job["pool_name"] == Value::from(warmup.as_str()))
-            .count();
-        assert_eq!(
-            warmups, 1,
-            "a client should get the job known before it connected once"
-        );
-        // And then every job sent while they connected, from the first one
-        // on, without a gap and without one twice.
+        // A client that falls behind is brought up to date: it is sent the
+        // latest job of every pool again, from the first job on, and then
+        // the new jobs. So the jobs it got come in runs, each from the first
+        // job on, without a gap and without one twice, and every run starts
+        // with the jobs a new client gets, among them the one that was known
+        // before any of the clients connected.
         let got: Vec<usize> = jobs
             .iter()
             .filter_map(|job| numbers.get(job["pool_name"].as_str().unwrap_or_default()))
             .copied()
             .collect();
-        let expected: Vec<usize> = (0..got.len()).collect();
+        let mut runs: Vec<Vec<usize>> = Vec::new();
+        for number in got {
+            match runs.last_mut() {
+                Some(run) if number != 0 => run.push(number),
+                _ => runs.push(vec![number]),
+            }
+        }
+        for run in &runs {
+            let expected: Vec<usize> = (0..run.len()).collect();
+            assert_eq!(
+                run, &expected,
+                "a client should get every job once and in order, until it falls behind"
+            );
+        }
+        let warmups = jobs
+            .iter()
+            .filter(|job| job["pool_name"] == Value::from(warmup.as_str()))
+            .count();
         assert_eq!(
-            got, expected,
-            "a client should get every job once and in order"
+            warmups,
+            runs.len().max(1),
+            "a client should get the job known before it connected once per run"
         );
-        // A client that falls too far behind is hung up on, which is the
-        // only reason for it to not get them all.
+        // A client that keeps falling behind is hung up on, which is the only
+        // reason for it to not get them all.
+        let last_run = runs.last().map(|run| run.len()).unwrap_or_default();
         assert!(
-            got.len() == JOBS || !connected,
-            "a client that is still connected should get all {} jobs, got {}",
+            last_run == JOBS || !connected,
+            "a client that is still connected should get all {} jobs, got {:?}",
             JOBS,
-            got.len()
+            runs
         );
         client.hang_up();
     }
@@ -1020,4 +1035,188 @@ async fn test_clients_coming_and_going_do_not_stop_the_server() {
     let next = unique_name("next");
     sender.send(real_block_job(&next)).await.unwrap();
     wait_until_known(addr, &next).await;
+}
+
+impl SlowClient {
+    /// The next message the client read, parsed as JSON.
+    async fn next_message(&self) -> Value {
+        let msg = timeout(WAIT, self.messages.recv())
+            .await
+            .expect("the client should receive a message")
+            .expect("the client should still be connected");
+        serde_json::from_str(&msg).expect("every message should be JSON")
+    }
+
+    /// Waits until the server has begun to send the client something it has
+    /// not read yet.
+    fn wait_until_sent_something(&self) {
+        self.connection
+            .set_read_timeout(Some(WAIT))
+            .expect("a read timeout on the connection");
+        match self.connection.peek(&mut [0u8; 1]) {
+            Ok(read) if read > 0 => (),
+            other => panic!(
+                "the server should send the client something, got {:?}",
+                other
+            ),
+        }
+    }
+}
+
+/// A client that did not keep up used to be hung up on. Only carrying on with
+/// the jobs coming next would not do either: a pool whose newest job the
+/// client missed would keep showing an older one on the page until that pool
+/// sends again, at a new block one with the old block height. So the client
+/// is sent the latest job of every pool again.
+#[async_std::test]
+async fn test_a_client_that_fell_behind_is_brought_up_to_date() {
+    let (addr, sender) = start_server();
+    let big = unique_name("big");
+    let marker = unique_name("marker");
+    let pools: Vec<String> = (0..JOB_QUEUE_CAPACITY + 20)
+        .map(|i| unique_name(&format!("pool-{}", i)))
+        .collect();
+
+    // Every pool has sent a job before the client connects, and the client
+    // gets them all, the way the page shows them: the latest job by pool.
+    for pool in &pools {
+        sender.send(real_block_job(pool)).await.unwrap();
+    }
+    wait_until_known(addr, &pools[pools.len() - 1]).await;
+    let client = SlowClient::connect(addr).await;
+    client.read_more(pools.len()).await;
+    let mut page = std::collections::BTreeMap::new();
+    for _ in 0..pools.len() {
+        let job = client.next_message().await;
+        page.insert(
+            job["pool_name"].as_str().unwrap_or_default().to_string(),
+            job,
+        );
+    }
+
+    // The client stops reading. A job too big to be sent to it in one go
+    // blocks the sending, so the jobs coming in once the server is at it pile
+    // up for the client. A small job by the same pool follows, so that the
+    // big one is not among the latest jobs anymore.
+    sender
+        .send(big_block_job(&big, ENOUGH_TO_BLOCK))
+        .await
+        .unwrap();
+    client.wait_until_sent_something();
+    sender.send(real_block_job(&big)).await.unwrap();
+    // Then every pool sends a newer job, like at a new block. They are more
+    // than the server keeps for a client, so some are thrown away.
+    let mut newer = real_block_job(&pools[0]);
+    newer.timestamp = newer.timestamp + chrono::TimeDelta::seconds(60);
+    for pool in &pools {
+        let mut job = newer.clone();
+        job.pool.name = pool.clone();
+        sender.send(job).await.unwrap();
+    }
+    // A new client getting the job sent last means the server is done with
+    // all of them.
+    sender.send(real_block_job(&marker)).await.unwrap();
+    wait_until_known(addr, &marker).await;
+
+    // The client reads again, everything it is sent, until it shows the
+    // newer job of every pool and the job sent last. Reading the big job
+    // takes a while.
+    let up_to_date = |page: &std::collections::BTreeMap<String, Value>| {
+        page.contains_key(&marker)
+            && pools
+                .iter()
+                .all(|pool| page[pool]["job_timestamp"] == Value::from(newer.timestamp.timestamp()))
+    };
+    client.read_more(1000).await;
+    let deadline = Instant::now() + 2 * WAIT;
+    while !up_to_date(&page) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Ok(Ok(msg)) = timeout(left, client.messages.recv()).await else {
+            break;
+        };
+        let job: Value = serde_json::from_str(&msg).expect("every message should be JSON");
+        page.insert(
+            job["pool_name"].as_str().unwrap_or_default().to_string(),
+            job,
+        );
+    }
+
+    // It is still connected and shows the newer job of every pool.
+    for pool in &pools {
+        assert_eq!(
+            page[pool]["job_timestamp"],
+            Value::from(newer.timestamp.timestamp()),
+            "the client should show the newer job by '{}'",
+            pool
+        );
+    }
+    assert!(
+        page.contains_key(&marker),
+        "the client should have got the job sent last"
+    );
+
+    // And it is still served: the jobs that come in from now on reach it.
+    let after = unique_name("after");
+    sender.send(real_block_job(&after)).await.unwrap();
+    while client.next_message().await["pool_name"] != Value::from(after.as_str()) {}
+    client.hang_up();
+}
+
+/// A client that falls behind before it was sent a single new job since it
+/// was brought up to date cannot keep up. It is hung up on instead of being
+/// brought up to date over and over.
+#[async_std::test]
+async fn test_a_client_that_cannot_keep_up_is_hung_up_on() {
+    let (addr, sender) = start_server();
+    let warmup = unique_name("warmup");
+    let big = unique_name("big");
+    let filler = unique_name("filler");
+
+    sender.send(real_block_job(&warmup)).await.unwrap();
+    wait_until_known(addr, &warmup).await;
+    let client = SlowClient::connect(addr).await;
+    client.read_more(1).await;
+    client.next_message().await;
+
+    // The client falls behind a first time: it does not read, a big job
+    // blocks the sending, and more jobs than the server keeps for a client
+    // come in meanwhile.
+    sender
+        .send(big_block_job(&big, ENOUGH_TO_BLOCK))
+        .await
+        .unwrap();
+    client.wait_until_sent_something();
+    for _ in 0..JOB_QUEUE_CAPACITY + 5 {
+        sender.send(real_block_job(&filler)).await.unwrap();
+    }
+    assert_jobs_drain(&sender).await;
+
+    // The client reads the big job, and the server goes on to bring it up to
+    // date. The latest jobs include the big one again, so the sending blocks
+    // again. It has begun once there is something to read on the connection.
+    client.read_more(1).await;
+    assert_eq!(
+        client.next_message().await["pool_name"],
+        Value::from(big.as_str())
+    );
+    client.wait_until_sent_something();
+
+    // More jobs than the server keeps for a client come in before the client
+    // got a single new one.
+    for _ in 0..JOB_QUEUE_CAPACITY + 5 {
+        sender.send(real_block_job(&filler)).await.unwrap();
+    }
+    assert_jobs_drain(&sender).await;
+
+    // Once the client has read what it was being sent, it is hung up on.
+    // Reading the big job again takes a while.
+    client.read_more(1000).await;
+    let start = Instant::now();
+    loop {
+        match timeout(WAIT, client.messages.recv()).await {
+            Ok(Ok(_)) if start.elapsed() < 2 * WAIT => continue,
+            Ok(Err(_)) => break,
+            _ => panic!("the server should hang up on a client that cannot keep up"),
+        }
+    }
 }

@@ -44,7 +44,9 @@ const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const CLIENT_PING_INTERVAL: Duration = Duration::from_secs(30);
 
 /// How many new jobs the server keeps for a client that has not been sent
-/// them yet. A client that falls further behind than this is hung up on.
+/// them yet. A client that falls further behind than this is sent the latest
+/// job of every pool again, or hung up on if it fell behind before it was
+/// sent a single new job.
 ///
 /// At a new block, every pool sends a job within about a second, while a
 /// client that just connected may still be being sent the latest job of every
@@ -214,6 +216,12 @@ fn ping(websocket: &mut WebSocket<ClientConnection>) -> bool {
     true
 }
 
+/// Sends the jobs one after the other. Returns false as soon as one could not
+/// be sent, like [`send_job`].
+fn send_jobs(websocket: &mut WebSocket<ClientConnection>, jobs: &[JobUpdate]) -> bool {
+    jobs.iter().all(|job| send_job(websocket, job))
+}
+
 /// Subscribes a client to the new jobs and copies out the most recent job of
 /// every pool, both while holding the lock that the task reading the jobs
 /// holds while it stores a job and hands it on. So every job is either among
@@ -283,32 +291,70 @@ fn serve_client(
     // reads the jobs needs it for every job, and a client that keeps reading,
     // however slowly, would hold it up for as long as it likes, one that stops
     // reading until a send times out.
-    for job in &recent_jobs_snapshot {
-        if !send_job(&mut websocket, job) {
-            close_websocket(&mut websocket);
-            return;
-        }
+    if !send_jobs(&mut websocket, &recent_jobs_snapshot) {
+        close_websocket(&mut websocket);
+        return;
     }
 
+    // Whether the client was sent a new job since it connected or was last
+    // brought up to date after falling behind. Both send it the latest job of
+    // every pool.
+    let mut kept_up = false;
     // Send the new jobs as they come in. When none comes in for a while, the
     // client is pinged instead, so that one that went away is noticed even
     // then.
     loop {
-        let job = match next_job_within(&mut jobs, ping_interval) {
-            Some(Ok(j)) => j,
-            Some(Err(e)) => {
-                warn!("Could not receive broadcast-job for websocket: {}", e);
+        match next_job_within(&mut jobs, ping_interval) {
+            Some(Ok(job)) => {
+                if !send_job(&mut websocket, &job) {
+                    break;
+                }
+                kept_up = true;
+            }
+            // The client did not keep up, and new jobs it had not been sent
+            // yet were thrown away to make room. The page shows the latest job
+            // of every pool, and a pool whose job was thrown away would keep
+            // showing an older one there until it sends again. So the client
+            // is brought up to date instead: subscribed anew and sent the
+            // latest job of every pool again, the same way as when it
+            // connected.
+            //
+            // Falling behind takes more than the JOB_QUEUE_CAPACITY jobs the
+            // server keeps for a client, so this happens at most once per that
+            // many jobs coming in. A client that falls behind before it was
+            // sent a single new job since it connected or was last brought up
+            // to date missed that many jobs while it was being sent the latest
+            // job of every pool. Bringing it up to date again would likely end
+            // the same way, so it is hung up on instead of being brought up to
+            // date over and over. One that stops reading altogether is hung up
+            // on once a send times out.
+            Some(Err(RecvError::Overflowed(missed))) => {
+                if !kept_up {
+                    debug!(
+                        "A websocket client fell behind before it was sent a single new job, hanging up on it"
+                    );
+                    break;
+                }
+                debug!(
+                    "A websocket client did not keep up and missed {} job update(s), sending it the latest job of every pool again",
+                    missed
+                );
+                let (resubscribed, recent_jobs_snapshot) = subscribe(&new_jobs, &recent_jobs);
+                jobs = resubscribed;
+                kept_up = false;
+                if !send_jobs(&mut websocket, &recent_jobs_snapshot) {
+                    break;
+                }
+            }
+            Some(Err(RecvError::Closed)) => {
+                debug!("No more jobs for the websocket clients, closing the connection");
                 break;
             }
             None => {
                 if !ping(&mut websocket) {
                     break;
                 }
-                continue;
             }
-        };
-        if !send_job(&mut websocket, &job) {
-            break;
         }
     }
 
