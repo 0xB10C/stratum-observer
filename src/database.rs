@@ -15,18 +15,48 @@ pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("./migrations/");
 /// How long to wait before trying to reach the database again.
 pub const DEFAULT_RETRY_DELAY: Duration = Duration::from_secs(3);
 
-/// After this many failed attempts to reach the database, the jobs waiting in
-/// the channel are thrown away. The database has been gone for a while by
-/// then and the channel would otherwise grow without bounds.
+/// After this many failed attempts in a row to reach the database or to write
+/// a job into it, the jobs waiting in the channel are thrown away. The
+/// database has been gone, or has taken no job, for a while by then and the
+/// channel would otherwise grow without bounds.
 pub const DISCARD_BACKLOG_AFTER_ATTEMPTS: u32 = 5;
 
-/// Tells whether the error means the connection to the database is gone. A new
-/// connection can fix that, while all other errors are about the row itself.
-fn is_connection_error(e: &DieselError) -> bool {
+/// Tells whether the database refused this one job, rather than being unable
+/// to take any job at all.
+///
+/// Only a few errors are about the job itself: the row is already there, it
+/// holds a null where the table wants a value, it does not pass a check, or it
+/// points at something that is not there. One of its values not even being
+/// something we can send belongs here too, the job never reached the database
+/// then. Dropping that one job and carrying on is right, the jobs around it
+/// are fine and have no reason to fail with it.
+///
+/// Everything else is taken to mean that the database or its schema cannot be
+/// written right now: no permission to write, a read only transaction after a
+/// failover to a standby, a table or a column that is not there, a disk that
+/// is full. Dropping jobs does not help with any of those, so the job is kept
+/// and tried again on a new connection after a wait. That loses nothing when
+/// the trouble is over within about `DISCARD_BACKLOG_AFTER_ATTEMPTS` waits.
+/// After that the job and the ones waiting behind it are thrown away, the same
+/// as for a database that cannot be reached.
+///
+/// diesel has a name for only a few of the errors PostgreSQL reports. It calls
+/// all others `Unknown` and does not hand on the code PostgreSQL gave them, so
+/// a missing permission, a full disk, the error of a trigger, an exclusion
+/// constraint and a value of one row that the database does not take all look
+/// the same here. Such an error about one row is tried again like the others,
+/// and once the attempts run out it takes the jobs waiting behind it with it,
+/// where dropping it would have cost only that one job.
+fn only_this_job_is_refused(e: &DieselError) -> bool {
     matches!(
         e,
-        DieselError::DatabaseError(DatabaseErrorKind::ClosedConnection, _)
-            | DieselError::DatabaseError(DatabaseErrorKind::UnableToSendCommand, _)
+        DieselError::DatabaseError(
+            DatabaseErrorKind::UniqueViolation
+                | DatabaseErrorKind::NotNullViolation
+                | DatabaseErrorKind::CheckViolation
+                | DatabaseErrorKind::ForeignKeyViolation,
+            _,
+        ) | DieselError::SerializationError(_)
     )
 }
 
@@ -69,9 +99,10 @@ pub async fn db_writer_task(
 ) {
     info!("Started database writer task with database at {}", db_url);
     let mut failed_attempts: u32 = 0;
-    // The job the database did not take because the connection broke under it.
-    // It is kept here and written on the next connection, so a connection that
-    // comes and goes costs no job, but may store this one twice: an insert that
+    // The job the database did not take, for any reason other than one about
+    // the row itself. It is kept here and written on the next connection, so a
+    // connection that comes and goes, or a database that cannot be written for
+    // a short while, costs no job. It may store this one twice: an insert that
     // went through just before the connection broke is written again, and
     // nothing in the table tells the two rows apart.
     let mut in_flight: Option<NewJobUpdate> = None;
@@ -105,8 +136,8 @@ pub async fn db_writer_task(
         };
 
         loop {
-            // A job that was in flight when the last connection broke is
-            // written first, before anything new is taken from the channel.
+            // A job the last connection did not take is written first,
+            // before anything new is taken from the channel.
             let job = match in_flight.take() {
                 Some(job) => job,
                 None => match receiver.recv().await {
@@ -122,26 +153,30 @@ pub async fn db_writer_task(
                 .values(&job)
                 .execute(&mut conn)
             {
-                if is_connection_error(&e) {
-                    error!("Lost the connection to the database while inserting a job, keeping the job for the next connection: {}", e);
-                    in_flight = Some(job);
-                    // One more failed attempt, on top of the ones before it.
-                    // Starting the count over here would keep it from ever
-                    // reaching the number of attempts after which the backlog
-                    // is thrown away, as long as it is the writing that fails
-                    // and not the connecting: a job that breaks the connection
-                    // every time would be tried forever, and nothing behind
-                    // it would be written.
-                    failed_attempts = failed_attempts.saturating_add(1);
-                    break;
+                if only_this_job_is_refused(&e) {
+                    // Something is wrong with this job, so it is the only one
+                    // we give up on. The jobs waiting behind it are still fine.
+                    error!(
+                        "The database refused the job of pool '{}' from {}, dropping it: {}",
+                        job.pool, job.timestamp, e
+                    );
+                    continue;
                 }
-                // Something is wrong with this job, so it is the only one we
-                // give up on. The jobs waiting behind it are still fine.
-                error!(
-                    "Could not insert a job into the database, dropping it: {}",
-                    e
-                );
-                continue;
+                // The database cannot be written at the moment. Keep the job
+                // and try it again on a new connection after the delay. The
+                // migrations run on that connection too, but they only add
+                // what they have not added before: a table that was dropped
+                // by hand stays missing.
+                error!("Could not write the job of pool '{}' from {} to the database, keeping it for the next connection: {}", job.pool, job.timestamp, e);
+                in_flight = Some(job);
+                // One more failed attempt, on top of the ones before it.
+                // Starting the count over here would keep it from ever
+                // reaching the number of attempts after which the backlog is
+                // thrown away, as long as it is the writing that fails and not
+                // the connecting: the job would be tried forever, and nothing
+                // behind it would be written.
+                failed_attempts = failed_attempts.saturating_add(1);
+                break;
             }
 
             // A job went into the database, so whatever failed before it is
@@ -156,37 +191,58 @@ mod tests {
     use super::*;
 
     /// An error of the given kind, the way diesel hands on what PostgreSQL
-    /// reported. The message is the one a terminated connection gives.
+    /// reported. Only the kind is looked at, so the message is always the
+    /// same.
     fn database_error(kind: DatabaseErrorKind) -> DieselError {
-        DieselError::DatabaseError(
-            kind,
-            Box::new("server closed the connection unexpectedly".to_string()),
-        )
+        DieselError::DatabaseError(kind, Box::new("the database said no".to_string()))
     }
 
-    /// Only a connection that is gone is worth opening again. Mistaking a row
-    /// the database refuses for a lost connection would mean reconnecting over
-    /// and over, and taking a lost connection for a bad row would mean
-    /// throwing away every job from then on.
+    /// Only the job the database picked out is dropped, and the kind of error
+    /// diesel hands on is all that tells it apart. Taking a database that
+    /// cannot be written for a bad job would mean dropping every job from then
+    /// on, and taking a bad job for a database that cannot be written would
+    /// mean opening connections over and over.
     #[test]
-    fn a_lost_connection_is_told_apart_from_a_refused_row() {
-        assert!(is_connection_error(&database_error(
-            DatabaseErrorKind::ClosedConnection
-        )));
-        assert!(is_connection_error(&database_error(
-            DatabaseErrorKind::UnableToSendCommand
-        )));
+    fn a_refused_job_is_told_apart_from_a_database_that_cannot_be_written() {
+        for kind in [
+            DatabaseErrorKind::UniqueViolation,
+            DatabaseErrorKind::NotNullViolation,
+            DatabaseErrorKind::CheckViolation,
+            DatabaseErrorKind::ForeignKeyViolation,
+        ] {
+            assert!(
+                only_this_job_is_refused(&database_error(kind)),
+                "{:?} is about the one job",
+                kind
+            );
+        }
+        assert!(
+            only_this_job_is_refused(&DieselError::SerializationError(Box::new(std::fmt::Error))),
+            "a value that cannot be sent is about the one job"
+        );
 
-        assert!(!is_connection_error(&database_error(
-            DatabaseErrorKind::UniqueViolation
-        )));
-        assert!(!is_connection_error(&database_error(
-            DatabaseErrorKind::NotNullViolation
-        )));
-        assert!(!is_connection_error(&database_error(
-            DatabaseErrorKind::Unknown
-        )));
-        assert!(!is_connection_error(&DieselError::NotFound));
+        for kind in [
+            DatabaseErrorKind::ClosedConnection,
+            DatabaseErrorKind::UnableToSendCommand,
+            DatabaseErrorKind::ReadOnlyTransaction,
+            DatabaseErrorKind::SerializationFailure,
+        ] {
+            assert!(
+                !only_this_job_is_refused(&database_error(kind)),
+                "{:?} says the database cannot be written",
+                kind
+            );
+        }
+        // diesel calls every error it has no name for `Unknown`, whatever it
+        // is about: a permission or a table that is missing, a full disk, but
+        // also an error that only one row runs into. Nothing here can tell
+        // those apart, and all of them count as the database not taking
+        // writes.
+        assert!(
+            !only_this_job_is_refused(&database_error(DatabaseErrorKind::Unknown)),
+            "an error diesel has no name for counts as the database not taking writes"
+        );
+        assert!(!only_this_job_is_refused(&DieselError::NotFound));
     }
 
     #[async_std::test]

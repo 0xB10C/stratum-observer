@@ -296,6 +296,134 @@ async fn test_a_refused_job_does_not_drop_the_queued_jobs() {
     constraint.remove(&mut conn);
 }
 
+/// Makes the database refuse the rows of one pool with a message and a
+/// SQLSTATE of our choosing, so a test can stage the failure a real database
+/// reports without touching the rows of the tests running next to it.
+struct RefusingTrigger {
+    name: String,
+}
+
+impl RefusingTrigger {
+    fn install(
+        conn: &mut PgConnection,
+        pool_name: &str,
+        message: &str,
+        sql_state: &str,
+    ) -> RefusingTrigger {
+        let name = unique_name("refuse").replace('-', "_");
+        change_table(
+            conn,
+            &format!(
+                "CREATE FUNCTION {name}() RETURNS trigger AS $$ BEGIN \
+                 IF NEW.pool = '{pool_name}' THEN \
+                 RAISE EXCEPTION '{message}' USING ERRCODE = '{sql_state}'; \
+                 END IF; RETURN NEW; END; $$ LANGUAGE plpgsql"
+            ),
+        )
+        .expect("creating the trigger function should work");
+        change_table(
+            conn,
+            &format!(
+                "CREATE TRIGGER {name} BEFORE INSERT ON job_updates \
+                 FOR EACH ROW EXECUTE FUNCTION {name}()"
+            ),
+        )
+        .expect("creating the trigger should work");
+        RefusingTrigger { name }
+    }
+
+    fn remove(self, conn: &mut PgConnection) {
+        let _ = change_table(conn, &format!("DROP TRIGGER {} ON job_updates", self.name));
+        let _ = change_table(conn, &format!("DROP FUNCTION {}()", self.name));
+    }
+}
+
+/// A delay long enough that a test can look at the jobs waiting between two
+/// attempts of the writer, and that the backlog is not thrown away while it
+/// does.
+const SLOW_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Waits until the writer has taken the first job out of the channel, and
+/// then checks that the given number of jobs stays in it for a while. A writer
+/// that dropped the jobs it cannot write would empty the channel within
+/// moments; one that keeps them waits out `SLOW_RETRY_DELAY` before it tries
+/// again, and throws nothing away for several of those.
+async fn assert_jobs_keep_waiting<T>(sender: &async_channel::Sender<T>, waiting: usize) {
+    let start = std::time::Instant::now();
+    while sender.len() > waiting {
+        assert!(
+            start.elapsed() < WAIT,
+            "the writer should have taken the first job by now"
+        );
+        task::sleep(Duration::from_millis(5)).await;
+    }
+    let start = std::time::Instant::now();
+    while start.elapsed() < SLOW_RETRY_DELAY / 2 {
+        assert_eq!(
+            sender.len(),
+            waiting,
+            "the queued jobs should still be waiting while the database takes no writes"
+        );
+        task::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// After a failover the database that is left takes no writes: "cannot execute
+/// INSERT in a read-only transaction". That is not a problem with the job, so
+/// the jobs are kept until a database that takes them is back, as long as that
+/// is within about `DISCARD_BACKLOG_AFTER_ATTEMPTS` retry delays. After that
+/// they are thrown away; this test lets the database take writes again well
+/// before.
+///
+/// The test stages the failure with a trigger that reports what PostgreSQL
+/// reports, SQLSTATE and all. A role with default_transaction_read_only on
+/// would be closer to the real thing, but then the migrations already fail
+/// when the connection is opened and the writer never gets to a job.
+#[async_std::test]
+async fn test_a_read_only_database_does_not_drop_every_job() {
+    let db_url = match test_database_url() {
+        Some(url) => url,
+        None => return,
+    };
+    let mut conn = connect(&db_url);
+    let pool = unique_name("pool");
+    let after_pool = unique_name("pool");
+    let trigger = RefusingTrigger::install(
+        &mut conn,
+        &pool,
+        "cannot execute INSERT in a read-only transaction",
+        "25006",
+    );
+
+    let (sender, receiver) = async_channel::unbounded();
+    for _ in 0..3 {
+        sender.send(real_block_job(&pool)).await.unwrap();
+    }
+    let url = db_url.clone();
+    task::spawn(async move { db_writer_task(receiver, &url, SLOW_RETRY_DELAY).await });
+
+    // One job is held back for the next connection, the other two wait in the
+    // channel. None of them is dropped just because the database would not
+    // take the first one.
+    assert_jobs_keep_waiting(&sender, 2).await;
+    assert!(
+        rows_of_pool(&mut conn, &pool).is_empty(),
+        "nothing can be written while the database takes no writes"
+    );
+
+    // The database takes writes again.
+    trigger.remove(&mut conn);
+    sender.send(real_block_job(&after_pool)).await.unwrap();
+
+    let rows = wait_for_rows(&mut conn, &pool, 3).await;
+    assert_eq!(
+        rows.len(),
+        3,
+        "every job that waited should be written once the database takes writes again"
+    );
+    wait_for_rows(&mut conn, &after_pool, 1).await;
+}
+
 /// Cuts the connections of everything that calls itself by the given
 /// application name, the way a restart of the database or a firewall does.
 /// Returns how many connections were cut.
