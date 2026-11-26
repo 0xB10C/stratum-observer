@@ -140,12 +140,10 @@ impl FakePool {
                     break;
                 }
             }
-            // Nothing left to send. A pool that hangs up does so now, once the
-            // client has everything that was queued for it.
-            if close_after_handshake {
-                if let Some(stream) = writing.lock().await.clone() {
-                    let _ = stream.shutdown(Shutdown::Both);
-                }
+            // Nothing left to send and nothing more coming, so the pool hangs
+            // up - once the client has everything that was queued for it.
+            if let Some(stream) = writing.lock().await.clone() {
+                let _ = stream.shutdown(Shutdown::Both);
             }
         });
 
@@ -213,6 +211,21 @@ impl FakePool {
             .send(format!("{}\n", line))
             .await
             .expect("the fake pool should be able to send to the client");
+    }
+
+    /// Sends a line without the newline that ends it, the way a pool that
+    /// hangs up in the middle of a line leaves it.
+    pub async fn send_without_newline(&self, line: &str) {
+        self.to_client
+            .send(line.to_string())
+            .await
+            .expect("the fake pool should be able to send to the client");
+    }
+
+    /// Hangs up on the client once everything queued for it has been sent.
+    /// Nothing can be sent afterwards.
+    pub fn hang_up(&self) {
+        self.to_client.close();
     }
 }
 

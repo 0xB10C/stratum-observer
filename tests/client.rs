@@ -52,6 +52,14 @@ fn start_client(pool: Pool) -> (task::JoinHandle<()>, Receiver<JobUpdate<'static
     (handle, job_receiver)
 }
 
+/// Waits for the client to give up on its connection and return, the way the
+/// caller in `main.rs` needs it to to open a new one.
+async fn run_returns(run: task::JoinHandle<()>) {
+    timeout(SOON, run)
+        .await
+        .expect("the client should give up on the connection and return");
+}
+
 /// Waits for the next request the client sends to the pool.
 async fn next_request(server: &FakePool) -> json_rpc::StandardRequest {
     let line = timeout(SOON, server.requests.recv())
@@ -373,4 +381,35 @@ async fn a_long_but_real_job_is_handed_on() {
         "the long job should be handed on with its whole merkle branch"
     );
     drop(run);
+}
+
+/// A pool can hang up in the middle of a line, leaving the last line without
+/// the newline that ends it. What it sent before hanging up is still a job, so
+/// it is handed on rather than lost with the connection.
+#[async_std::test]
+async fn the_last_line_of_a_pool_that_hangs_up_is_handed_on() {
+    let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
+    // No max lifetime: nothing but the closed connection can end this run.
+    let (run, jobs) = start_client(pool("Abrupt Pool", &server.address, None));
+    assert_eq!(next_job(&jobs).await.job.merkle_branch.len(), 2);
+
+    // One more job, with no newline behind it, and then the pool is gone. The
+    // single node of its merkle branch tells it apart from the job before.
+    server
+        .send_without_newline(&fake_pool::notify_with(
+            &[fake_pool::MERKLE_BRANCH[0].to_string()],
+            "21048000",
+            "17031abe",
+            "66bca309",
+        ))
+        .await;
+    server.hang_up();
+
+    let job = next_job(&jobs).await;
+    assert_eq!(
+        job.job.merkle_branch.len(),
+        1,
+        "the last line of the pool should have become a job"
+    );
+    run_returns(run).await;
 }
