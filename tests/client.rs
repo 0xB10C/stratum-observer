@@ -191,6 +191,67 @@ async fn a_new_extranonce_is_used_for_the_jobs_that_follow() {
     assert_eq!(second.extranonce2_size, 2);
 }
 
+/// A real extranonce2 is a handful of bytes. A pool that asks for more than
+/// the client takes from a pool must not get a job recorded with it: every
+/// coinbase the client reports is built by allocating that many bytes.
+#[async_std::test]
+async fn an_implausible_extranonce_size_in_the_subscribe_answer_is_refused() {
+    log_capture::start();
+    let name = "Greedy Subscribe";
+    let server = FakePool::start(Behaviour::SubscribeResult(format!(
+        r#"[[["mining.notify","abc"]],"f11f9113",{}]"#,
+        1u64 << 40
+    )))
+    .await;
+    // No max lifetime: nothing but the answer itself can end this run.
+    let (run, jobs) = start_client(pool(name, &server.address, None));
+
+    run_returns(run).await;
+    no_job(&jobs).await;
+    assert!(
+        log_capture::logged(&format!("'{}' asked for an extranonce2 of", name)),
+        "the client should report the size it refused"
+    );
+}
+
+/// A pool can hand out a new extranonce in the middle of a session, with a new
+/// size for the extranonce2 - which is just as unbelievable there.
+#[async_std::test]
+async fn an_implausible_extranonce_size_from_a_set_extranonce_is_refused() {
+    log_capture::start();
+    let name = "Greedy Extranonce";
+    let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
+    // No max lifetime: nothing but the new extranonce can end this run.
+    let (run, jobs) = start_client(pool(name, &server.address, None));
+    let first = next_job(&jobs).await;
+    assert_eq!(first.extranonce2_size, fake_pool::EXTRANONCE2_SIZE);
+
+    server
+        .send(&fake_pool::set_extranonce(
+            "aabbccddee",
+            &(1u64 << 40).to_string(),
+        ))
+        .await;
+    server.send(&fake_pool::notify()).await;
+
+    no_job(&jobs).await;
+    run_returns(run).await;
+    assert!(
+        log_capture::logged(&format!("'{}' asked for an extranonce2 of", name)),
+        "the client should report the size it refused"
+    );
+    // That is all it reports: the job behind the new extranonce goes with the
+    // connection, and nothing is ignored.
+    assert!(
+        !log_capture::logged(&format!("'{}' sent a job before", name)),
+        "the job that came after the refused extranonce should not be handled"
+    );
+    assert!(
+        !log_capture::logged(&format!("could not handle '{}'", name)),
+        "the refused extranonce should not be reported as ignored"
+    );
+}
+
 #[async_std::test]
 async fn the_client_configures_subscribes_and_authorizes() {
     let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
