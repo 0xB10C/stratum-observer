@@ -209,7 +209,7 @@ impl<'a> Client<'static> {
             }
             drop(client_);
             // If we already know we're shutting down, we can break here
-            // and directly go into the wait-for-shutdown loop.
+            // and go straight to waiting for the shutdown below.
             if !receiver_shutdown.is_empty() {
                 warn!(
                     "Existing shutdown signal during client initialization loop for pool '{}'",
@@ -220,18 +220,16 @@ impl<'a> Client<'static> {
             task::sleep(Duration::from_secs(1)).await;
         }
 
-        // Wait-for-shutdown loop
-        loop {
-            match receiver_shutdown.recv().await {
-                Ok(_) => {
-                    // Try to shut down the stream. On errors, do nothing - just terminate this client (and open a new one).
-                    let _ = arc_stream.shutdown(Shutdown::Both);
-                    return;
-                }
-                Err(e) => {
-                    error!("Shutdown receiver closed before receiving shutdown: {}", e);
-                    return;
-                }
+        // Wait for the client to be shut down, then close the connection. If
+        // the channel closes without a shutdown having been sent, we report
+        // that and return all the same.
+        match receiver_shutdown.recv().await {
+            Ok(_) => {
+                // Try to shut down the stream. On errors, do nothing - just terminate this client (and open a new one).
+                let _ = arc_stream.shutdown(Shutdown::Both);
+            }
+            Err(e) => {
+                error!("Shutdown receiver closed before receiving shutdown: {}", e);
             }
         }
     }
