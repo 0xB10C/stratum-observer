@@ -1210,4 +1210,52 @@ mod tests {
             ]
         );
     }
+
+    /// A pool can send us a line of any length, and a log is no place for a
+    /// line of tens of kilobytes. The shortened line keeps the beginning of
+    /// the line and says how long the whole line was, so the log still tells
+    /// what came in.
+    #[test]
+    fn a_line_from_a_pool_is_shortened_for_the_log() {
+        assert_eq!(shortened(""), "");
+        assert_eq!(shortened("a line of a pool"), "a line of a pool");
+
+        // A line of as many characters as we log is handed on as it is.
+        let at_the_limit = "x".repeat(LOGGED_LINE_LIMIT);
+        assert_eq!(shortened(&at_the_limit), at_the_limit);
+
+        // One character more and the line is cut, with the length of the
+        // whole line next to it.
+        let over_the_limit = "x".repeat(LOGGED_LINE_LIMIT + 1);
+        assert_eq!(
+            shortened(&over_the_limit),
+            format!(
+                "{}... ({} bytes in total)",
+                at_the_limit,
+                LOGGED_LINE_LIMIT + 1
+            )
+        );
+
+        // What we log has to be a line of its own, so a line is cut between
+        // two characters and never in the middle of one - a character can
+        // take more than one byte.
+        let two_byte_characters = "ü".repeat(LOGGED_LINE_LIMIT + 10);
+        assert_eq!(
+            shortened(&two_byte_characters),
+            format!(
+                "{}... ({} bytes in total)",
+                "ü".repeat(LOGGED_LINE_LIMIT),
+                two_byte_characters.len()
+            )
+        );
+        let four_byte_characters = "🧊".repeat(LOGGED_LINE_LIMIT + 10);
+        assert_eq!(
+            shortened(&four_byte_characters),
+            format!(
+                "{}... ({} bytes in total)",
+                "🧊".repeat(LOGGED_LINE_LIMIT),
+                four_byte_characters.len()
+            )
+        );
+    }
 }
