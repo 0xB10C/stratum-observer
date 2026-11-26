@@ -699,3 +699,116 @@ async fn test_closed_job_channel_stops_the_writer() {
         "the job that was still queued should have been written before the writer stopped"
     );
 }
+
+/// Waits until a log line of the given writer holds the given text.
+async fn wait_for_log_line(writer: task::TaskId, text: &str) {
+    let start = std::time::Instant::now();
+    while log_lines_with(writer, text).is_empty() {
+        assert!(
+            start.elapsed() < WAIT,
+            "no log line of the writer said '{}' within {:?}",
+            text,
+            WAIT
+        );
+        task::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Waits until the writer has taken every job out of the channel.
+async fn wait_for_empty_channel<T>(sender: &async_channel::Sender<T>) {
+    let start = std::time::Instant::now();
+    while !sender.is_empty() {
+        assert!(
+            start.elapsed() < WAIT,
+            "the {} jobs in the channel should have been thrown away within {:?}",
+            sender.len(),
+            WAIT
+        );
+        task::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The jobs that are thrown away are counted, and the count is the whole loss
+/// since the writer started: the job that was on its way into the database
+/// when it broke is thrown away with the ones waiting behind it, and a second
+/// round of jobs adds to the first. A count that started over with every round
+/// would tell an operator far less was lost than really was.
+#[async_std::test]
+async fn test_the_jobs_thrown_away_add_up_over_several_rounds() {
+    let db_url = match test_database_url() {
+        Some(url) => url,
+        None => return,
+    };
+    collect_log_lines();
+    let mut conn = connect(&db_url);
+    let pool = unique_name("pool");
+    // Every write of this pool cuts the connection, so the connection and the
+    // migrations always work and no job of it ever reaches the database.
+    let cutter = ConnectionCutter::install(&mut conn, &pool, i64::MAX);
+    let retry_delay = Duration::from_millis(100);
+
+    // Both jobs are queued before the writer starts: the first is the one in
+    // flight when the connection breaks, the second waits in the channel.
+    let (sender, receiver) = async_channel::unbounded();
+    for _ in 0..2 {
+        sender.send(real_block_job(&pool)).await.unwrap();
+    }
+    let url = db_url.clone();
+    let writer = task::spawn(async move { db_writer_task(receiver, &url, retry_delay).await })
+        .task()
+        .id();
+
+    wait_for_empty_channel(&sender).await;
+    wait_for_log_line(writer, "(jobs thrown away so far: 2)").await;
+
+    // Three more jobs go the same way, and the count carries on from two
+    // instead of starting over.
+    for _ in 0..3 {
+        sender.send(real_block_job(&pool)).await.unwrap();
+    }
+    wait_for_empty_channel(&sender).await;
+    wait_for_log_line(writer, "(jobs thrown away so far: 5)").await;
+
+    cutter.remove(&mut conn);
+}
+
+/// A database that has been gone for a while has had the jobs that were
+/// waiting for it thrown away already, so there is nothing left to throw away
+/// on the attempts after that. The writer says nothing about jobs then: an
+/// operator who read that it threw jobs away would go looking for a loss that
+/// never happened.
+#[async_std::test]
+async fn test_no_jobs_are_claimed_thrown_away_when_none_were_waiting() {
+    // Port 1 is not open, so the writer cannot reach a database at all. No
+    // test database is needed for this.
+    let db_url = "postgres://127.0.0.1:1/nothing".to_string();
+    collect_log_lines();
+    let retry_delay = Duration::from_millis(100);
+
+    let (sender, receiver) = async_channel::unbounded();
+    sender
+        .send(real_block_job(&unique_name("pool")))
+        .await
+        .unwrap();
+    let url = db_url.clone();
+    let writer = task::spawn(async move { db_writer_task(receiver, &url, retry_delay).await })
+        .task()
+        .id();
+
+    // The one job that was waiting is thrown away, so the writer has reached
+    // the attempt after which it looks at the backlog on every attempt.
+    wait_for_empty_channel(&sender).await;
+    wait_for_log_line(writer, "threw away the 1 jobs").await;
+    // From here on nothing is waiting for it, on this and on many more
+    // attempts.
+    task::sleep(retry_delay * (DISCARD_BACKLOG_AFTER_ATTEMPTS + 5)).await;
+
+    let claimed = log_lines_with(writer, "threw away");
+    assert_eq!(
+        claimed.len(),
+        1,
+        "the writer should say it threw jobs away only when some were waiting: {:?}",
+        claimed
+    );
+    drop(sender);
+}
