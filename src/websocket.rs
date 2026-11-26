@@ -2,7 +2,7 @@ use crate::types::JobUpdate;
 use crate::types::JobUpdateJson;
 use async_broadcast::broadcast;
 use async_broadcast::Receiver as JobBroadcastReceiver;
-use async_broadcast::RecvError;
+use async_broadcast::{InactiveReceiver, RecvError, TrySendError};
 use async_channel::Receiver;
 use async_std::sync::Arc;
 use async_std::sync::RwLock;
@@ -42,6 +42,17 @@ const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// latest, and one that vanished without closing it once a ping or a job
 /// cannot be sent.
 const CLIENT_PING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How many new jobs the server keeps for a client that has not been sent
+/// them yet. A client that falls further behind than this is hung up on.
+///
+/// At a new block, every pool sends a job within about a second, while a
+/// client that just connected may still be being sent the latest job of every
+/// pool, which takes a while over a slow connection. So this is comfortably
+/// more than one job from every pool, of which there are around thirty. All
+/// clients share the one queue, so this many jobs in total is all the memory
+/// it takes, not this many per client.
+pub const JOB_QUEUE_CAPACITY: usize = 128;
 
 /// The job every pool sent last. Every client gets them when it connects.
 type RecentJobs = Arc<RwLock<BTreeMap<String, JobUpdate<'static>>>>;
@@ -203,6 +214,25 @@ fn ping(websocket: &mut WebSocket<ClientConnection>) -> bool {
     true
 }
 
+/// Subscribes a client to the new jobs and copies out the most recent job of
+/// every pool, both while holding the lock that the task reading the jobs
+/// holds while it stores a job and hands it on. So every job is either among
+/// the copied ones or comes through the subscription, never both, and as long
+/// as the client keeps up, never neither.
+fn subscribe(
+    new_jobs: &InactiveReceiver<JobUpdate<'static>>,
+    recent_jobs: &RecentJobs,
+) -> (
+    JobBroadcastReceiver<JobUpdate<'static>>,
+    Vec<JobUpdate<'static>>,
+) {
+    let recent_jobs_ = task::block_on(recent_jobs.read());
+    (
+        new_jobs.activate_cloned(),
+        recent_jobs_.values().cloned().collect(),
+    )
+}
+
 /// Opens the websocket on an incoming connection and sends the jobs to the
 /// client until it goes away.
 ///
@@ -212,7 +242,7 @@ fn ping(websocket: &mut WebSocket<ClientConnection>) -> bool {
 /// connections, the database writer and the jobs coming in.
 fn serve_client(
     stream: TcpStream,
-    mut jobs: JobBroadcastReceiver<JobUpdate<'static>>,
+    new_jobs: InactiveReceiver<JobUpdate<'static>>,
     recent_jobs: RecentJobs,
     ping_interval: Duration,
 ) {
@@ -237,20 +267,22 @@ fn serve_client(
             return;
         }
     };
+
+    // The client is subscribed only now that the websocket is open. New jobs
+    // pile up for a subscribed client until it is sent them, and a client
+    // still opening the websocket could fall behind on them before it is
+    // sent a single one.
+    let (mut jobs, recent_jobs_snapshot) = subscribe(&new_jobs, &recent_jobs);
     debug!(
         "Accepted new websocket connection: connections={}",
         jobs.receiver_count()
     );
 
-    // Send the recent jobs when the websocket is opened. Sending blocks, so
-    // the jobs are copied out of the map and the lock is let go of first: the
-    // task that reads the jobs needs the lock for every job it gets, and a
-    // client that keeps reading, however slowly, would hold it up for as long
-    // as it likes, one that stops reading until a send times out.
-    let recent_jobs_snapshot: Vec<JobUpdate> = {
-        let recent_jobs_ = task::block_on(recent_jobs.read());
-        recent_jobs_.values().cloned().collect()
-    };
+    // Send the jobs the client missed before it connected. They were copied
+    // out of the map and the lock was let go of before sending: the task that
+    // reads the jobs needs it for every job, and a client that keeps reading,
+    // however slowly, would hold it up for as long as it likes, one that stops
+    // reading until a send times out.
     for job in &recent_jobs_snapshot {
         if !send_job(&mut websocket, job) {
             close_websocket(&mut websocket);
@@ -315,7 +347,7 @@ pub async fn websocket_sender_task_with_listener(
     // broadcast receivers. The sender overflows to make sure we allways
     // empty the websocket_receiver channel, even when no active websocket
     // connections are avaliable.
-    let (mut sender, broadcast_receiver) = broadcast(10);
+    let (mut sender, broadcast_receiver) = broadcast(JOB_QUEUE_CAPACITY);
     let inactive_broadcast_receiver = broadcast_receiver.deactivate();
     sender.set_overflow(true);
     let recent_jobs: BTreeMap<String, JobUpdate<'static>> = BTreeMap::new();
@@ -331,24 +363,41 @@ pub async fn websocket_sender_task_with_listener(
                     return;
                 }
             };
-            {
-                // store the most recent job in a map to be able to send
-                // it to newly connecting clients
+            let handed_on = {
+                // Store the most recent job in a map to be able to send it to
+                // newly connecting clients, and hand it to the clients that
+                // are already connected.
+                //
+                // Both happen while holding the lock, because a client is
+                // subscribed and given the recent jobs while holding it too.
+                // That way a job either makes it into the jobs a connecting
+                // client is given, or it reaches that client as a new job, but
+                // never both, and as long as the client keeps up, never
+                // neither.
+                //
+                // Handing the job on must not wait while the lock is held.
+                // With nobody subscribed, the sender would wait for somebody
+                // to be, and as a client is only subscribed while holding the
+                // lock, that wait would last for good. So the job is only
+                // handed on if that can be done right away: the sender throws
+                // away the oldest job instead of waiting for a slow client,
+                // and a job that comes in while nobody is subscribed is not
+                // handed to anybody.
                 let mut recent_jobs_ = recent_jobs_write.write().await;
                 recent_jobs_.insert(job.pool.name.clone(), job.clone());
-            }
-            if sender.receiver_count() > 0 {
-                match sender.broadcast(job.clone()).await {
-                    Ok(_) => debug!(
-                        "broadcast new job by '{}' to {} websocket thread(s)",
-                        job.pool.name,
-                        sender.receiver_count()
-                    ),
-                    Err(e) => warn!(
-                        "Could not broadcast the job by '{}' to the websocket thread(s): {}",
-                        job.pool.name, e
-                    ),
-                }
+                sender.try_broadcast(job.clone())
+            };
+            match handed_on {
+                Ok(_) => debug!(
+                    "broadcast new job by '{}' to {} websocket thread(s)",
+                    job.pool.name,
+                    sender.receiver_count()
+                ),
+                Err(TrySendError::Inactive(_)) => (),
+                Err(e) => warn!(
+                    "Could not broadcast the job by '{}' to the websocket thread(s): {}",
+                    job.pool.name, e
+                ),
             }
         }
     });
@@ -373,14 +422,14 @@ pub async fn websocket_sender_task_with_listener(
     });
 
     while let Ok(stream) = stream_receiver.recv().await {
-        let jobs = inactive_broadcast_receiver.clone().activate();
+        let new_jobs = inactive_broadcast_receiver.clone();
         let recent_jobs_read = recent_jobs_rwl_arc.clone();
         // Handing the connection over to a thread of its own is all that
         // happens here. Everything a client needs blocks, and none of it may
         // run on the threads the async tasks run on.
         if let Err(e) = std::thread::Builder::new()
             .name("websocket-client".to_string())
-            .spawn(move || serve_client(stream, jobs, recent_jobs_read, CLIENT_PING_INTERVAL))
+            .spawn(move || serve_client(stream, new_jobs, recent_jobs_read, CLIENT_PING_INTERVAL))
         {
             warn!("Could not start a thread for a new websocket client: {}", e);
         }
@@ -452,9 +501,9 @@ mod tests {
         recent_jobs: &RecentJobs,
     ) -> std::thread::JoinHandle<()> {
         let (stream, _) = listener.accept().expect("the client should connect");
-        let jobs = new_jobs.activate_cloned();
+        let new_jobs = new_jobs.clone();
         let recent_jobs = recent_jobs.clone();
-        std::thread::spawn(move || serve_client(stream, jobs, recent_jobs, PING_INTERVAL))
+        std::thread::spawn(move || serve_client(stream, new_jobs, recent_jobs, PING_INTERVAL))
     }
 
     /// Opens a websocket to the address.
