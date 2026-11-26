@@ -27,6 +27,16 @@ const USER_AGENT: &str = "stratum-observer";
 const STRATUM_JOB_TIMEOUT_SECONDS: u64 = 60;
 /// The default max lifetime of a connection to a stratum server.
 const STRATUM_CONNECTION_MAX_LIFETIME_SECONDS: u32 = 590; // just below 10 minutes as some pools disconnect after 10 minutes
+/// The largest extranonce2 we take from a pool, in bytes. Pools ask for four
+/// or eight bytes, and both the extranonce1 and the extranonce2 have to fit
+/// into the input script of the coinbase next to the block height and the tag
+/// of the pool, so 32 bytes is already far more than any pool asks for. The
+/// library we read stratum with does not take an extranonce1 of more than 32
+/// bytes either: it panics on one while reading the message. The database and
+/// websocket tasks build the coinbase of every job (in src/types.rs) with an
+/// extranonce2 of the size a pool claims to want, so every job costs them at
+/// least that many bytes.
+const MAX_EXTRANONCE2_SIZE: usize = 32;
 /// How long to wait before handing a pool whose address we could not work out
 /// back to the caller, so it doesn't retry in a tight loop.
 const ENDPOINT_RETRY_DELAY_SECONDS: u64 = 3;
@@ -391,6 +401,30 @@ impl Client<'static> {
 }
 
 impl<'a> Client<'a> {
+    /// Whether the size a pool wants the extranonce2 to have is one we can
+    /// work with. There is nothing to carry on with from a size we do not
+    /// believe: keeping the one we have would make us report coinbases that
+    /// differ from the ones being mined, and taking the new one over would
+    /// make us allocate it for every job. So we give up on the connection and
+    /// let the caller open a new one.
+    fn extranonce2_size_is_plausible(&mut self, size: usize, message: &str) -> bool {
+        if size <= MAX_EXTRANONCE2_SIZE {
+            return true;
+        }
+        warn!(
+            "'{}' asked for an extranonce2 of {} bytes in {}, more than the {} bytes we take from a pool: giving up on the connection",
+            self.pool.name, size, message, MAX_EXTRANONCE2_SIZE
+        );
+        // We do not know what the pool builds its coinbases with any more, so
+        // no job of this connection can be reported, not even one that is
+        // still waiting to be handled: none of the lines queued behind this
+        // one is.
+        self.subscribed = false;
+        self.shutdown();
+        while self.receiver_incoming.try_recv().is_ok() {}
+        false
+    }
+
     /// Stops the client: the tasks around the connection wind down and
     /// [Client::run] returns, so the caller can open a new connection. Takes
     /// no await, so the message handlers can call it too.
@@ -423,6 +457,11 @@ impl<'a> IsClient<'a> for Client<'a> {
         &mut self,
         conf: &mut server_to_client::SetExtranonce,
     ) -> Result<(), Error<'a>> {
+        // Refusing the new extranonce takes nothing more than not applying it:
+        // the client has given up on the connection by then.
+        if !self.extranonce2_size_is_plausible(conf.extra_nonce2_size, "mining.set_extranonce") {
+            return Ok(());
+        }
         // These replace what the pool handed out when we subscribed. Every
         // coinbase from the next job on is built with them, so we have to take
         // them over - sticking to the old ones would make the coinbases we
@@ -497,8 +536,19 @@ impl<'a> IsClient<'a> for Client<'a> {
 
     fn handle_subscribe(
         &mut self,
-        _subscribe: &server_to_client::Subscribe<'a>,
+        subscribe: &server_to_client::Subscribe<'a>,
     ) -> Result<(), Error<'a>> {
+        // Only an error keeps the library from applying the answer, and with
+        // it a size we do not believe. The error is logged as a message we
+        // could not handle, right after the warning that says why.
+        if !self.extranonce2_size_is_plausible(
+            subscribe.extra_nonce2_size,
+            "the answer to our subscribe",
+        ) {
+            return Err(Error::IncorrectClientStatus(
+                "mining.subscribe with an extranonce2 size we do not take".to_string(),
+            ));
+        }
         // The library applies the extranonce of the answer as soon as we
         // return, so from here on the client can report jobs.
         self.subscribed = true;
