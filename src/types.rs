@@ -117,6 +117,28 @@ pub struct CoinbaseInfo {
     pub raw: Vec<u8>,
 }
 
+/// The tag we record instead of the coinbase tag when the coinbase can't be
+/// trusted. The pool writes the real tag and could put this text into it too,
+/// so it takes this prefix together with zeros for the height, the value and
+/// the output count to tell a row we rejected apart from a real job.
+fn rejection_tag(reason: &str) -> String {
+    format!("failed to deserialize coinbase: {}", reason)
+}
+
+impl CoinbaseInfo {
+    /// A coinbase we could not make sense of. Every number is zeroed and the
+    /// tag says what was wrong.
+    fn rejected(reason: &str, raw: Vec<u8>) -> CoinbaseInfo {
+        CoinbaseInfo {
+            height: 0,
+            tag: rejection_tag(reason),
+            value_sum: 0,
+            output_count: 0,
+            raw,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct JobUpdate<'a> {
     /// JobUpdate timestamp
@@ -170,36 +192,53 @@ impl JobUpdate<'_> {
                             "coinbase transaction has no inputs: rawtx={}",
                             encode_hex(&raw_coinbase),
                         );
-                        return CoinbaseInfo {
-                            height: 0,
-                            tag: "failed to deserialize coinbase: transaction has no inputs"
-                                .to_string(),
-                            value_sum: 0,
-                            output_count: 0,
-                            raw: raw_coinbase,
-                        };
+                        return CoinbaseInfo::rejected("transaction has no inputs", raw_coinbase);
+                    }
+                };
+
+                // The pool decides what output values it sends us and nothing
+                // checks them on the way in, so add them up without trusting
+                // them to stay in range. Two outputs of the largest value the
+                // format can hold are enough to overflow the sum, which
+                // panics in a debug build and wraps around silently in a
+                // release build.
+                //
+                // The limit is the whole money supply rather than just the
+                // largest number the database column can hold: a coinbase
+                // paying out more bitcoin than can ever exist is not a real
+                // coinbase either, and every value that passes this limit
+                // fits the column, so recording it can't go wrong later on.
+                let value_sum =
+                    coinbase
+                        .output
+                        .iter()
+                        .try_fold(bitcoin::Amount::ZERO, |sum, output| {
+                            sum.checked_add(output.value)
+                                .filter(|sum| *sum <= bitcoin::Amount::MAX_MONEY)
+                        });
+                let value_sum = match value_sum {
+                    Some(sum) => sum.to_sat(),
+                    None => {
+                        warn!(
+                            "coinbase transaction pays out more than every bitcoin that can exist: rawtx={}",
+                            encode_hex(&raw_coinbase),
+                        );
+                        return CoinbaseInfo::rejected(
+                            "output values add up to more than all bitcoin that can exist",
+                            raw_coinbase,
+                        );
                     }
                 };
 
                 CoinbaseInfo {
                     height: bip34_coinbase_block_height(&coinbase_script_sig).unwrap_or_default(),
                     tag: extract_coinbase_string(coinbase_script_sig),
-                    value_sum: coinbase
-                        .output
-                        .iter()
-                        .map(|o| o.value.to_sat() as u64)
-                        .sum::<u64>(),
+                    value_sum,
                     output_count: coinbase.output.len() as i32,
                     raw: raw_coinbase,
                 }
             }
-            Err(e) => CoinbaseInfo {
-                height: 0,
-                tag: format!("failed to deserialize coinbase: {}", e),
-                value_sum: 0,
-                output_count: 0,
-                raw: raw_coinbase,
-            },
+            Err(e) => CoinbaseInfo::rejected(&e.to_string(), raw_coinbase),
         }
     }
 
@@ -302,6 +341,123 @@ mod test {
         assert_eq!(info.output_count, 0);
         assert_eq!(info.value_sum, 0);
         assert_eq!(info.raw, job.raw_coinbase());
+        assert!(
+            info.tag.starts_with("failed to deserialize coinbase:"),
+            "the tag should say what went wrong, got {:?}",
+            info.tag
+        );
+    }
+
+    /// Build a job whose coinbase carries the given output values, so a test
+    /// can hand the code a coinbase that no real pool would ever send. The
+    /// transaction is put together the way a pool splits it, with one byte of
+    /// extranonce1 and one byte of extranonce2 inside the input script.
+    fn job_with_output_values(values: &[u64]) -> JobUpdate<'static> {
+        let mut outputs = String::new();
+        for value in values {
+            // Every output is a value in little endian byte order followed by
+            // an empty output script.
+            outputs.push_str(&encode_hex(&value.to_le_bytes()));
+            outputs.push_str("00");
+        }
+        // A version, one input spending nothing, and an input script holding a
+        // BIP34 height push plus the two extranonces.
+        let coinbase_1 = format!(
+            "01000000{}{}{}{}{}",
+            "01",
+            "0".repeat(64),
+            "ffffffff",
+            "06",
+            "03a4120d"
+        );
+        // The sequence, the outputs and the locktime.
+        let coinbase_2 = format!("ffffffff{:02x}{}00000000", values.len(), outputs);
+        let notify = format!(
+            r#"{{"method":"mining.notify","params":["job1","{}","{}","{}",[],"20000000","17031abe","66bca309",true]}}"#,
+            "0".repeat(64),
+            coinbase_1,
+            coinbase_2,
+        );
+        job_update_from_notify(&notify, "11", 1)
+    }
+
+    /// The largest number of satoshi that can ever exist.
+    fn max_money() -> u64 {
+        bitcoin::Amount::MAX_MONEY.to_sat()
+    }
+
+    #[test]
+    fn test_coinbase_with_output_values_that_do_not_add_up() {
+        // Two outputs that each claim the largest value the format can hold.
+        // Adding them up does not fit a satoshi amount at all.
+        let job = job_with_output_values(&[u64::MAX, u64::MAX]);
+        // The transaction itself deserializes, the values are just impossible.
+        assert!(job.coinbase().is_ok());
+
+        let info = job.coinbase_info();
+        assert_eq!(info.value_sum, 0);
+        assert_eq!(info.height, 0);
+        assert_eq!(info.output_count, 0);
+        assert_eq!(info.raw, job.raw_coinbase());
+        assert!(
+            info.tag.starts_with("failed to deserialize coinbase:"),
+            "the tag should say what went wrong, got {:?}",
+            info.tag
+        );
+
+        let row = NewJobUpdate::from(job);
+        assert_eq!(row.coinbase_value, 0);
+        assert_eq!(row.coinbase_height, 0);
+        assert_eq!(row.coinbase_output_count, 0);
+        assert!(
+            row.coinbase_tag
+                .starts_with("failed to deserialize coinbase:"),
+            "the stored tag should say what went wrong, got {:?}",
+            row.coinbase_tag
+        );
+    }
+
+    #[test]
+    fn test_coinbase_value_is_never_stored_as_negative() {
+        // One output just above what the database column can hold. Casting it
+        // would turn it into a negative number of satoshi.
+        let job = job_with_output_values(&[i64::MAX as u64 + 1]);
+        let row = NewJobUpdate::from(job);
+        assert!(
+            row.coinbase_value >= 0,
+            "a stored coinbase value must not be negative, got {}",
+            row.coinbase_value
+        );
+        assert_eq!(row.coinbase_value, 0);
+        assert!(
+            row.coinbase_tag
+                .starts_with("failed to deserialize coinbase:"),
+            "the stored tag should say what went wrong, got {:?}",
+            row.coinbase_tag
+        );
+    }
+
+    #[test]
+    fn test_coinbase_value_up_to_the_money_supply_is_kept() {
+        // A coinbase paying out every satoshi that can exist is still read,
+        // split over two outputs so the sum is what is checked.
+        let job = job_with_output_values(&[max_money() - 1, 1]);
+        let info = job.coinbase_info();
+        assert_eq!(info.value_sum, max_money());
+        assert_eq!(info.output_count, 2);
+
+        let row = NewJobUpdate::from(job);
+        assert_eq!(row.coinbase_value, max_money() as i64);
+    }
+
+    #[test]
+    fn test_coinbase_value_above_the_money_supply_is_rejected() {
+        // One satoshi more than can ever exist.
+        let job = job_with_output_values(&[max_money(), 1]);
+        let info = job.coinbase_info();
+        assert_eq!(info.value_sum, 0);
+        assert_eq!(info.height, 0);
+        assert_eq!(info.output_count, 0);
         assert!(
             info.tag.starts_with("failed to deserialize coinbase:"),
             "the tag should say what went wrong, got {:?}",
