@@ -68,17 +68,30 @@ pub async fn db_writer_task(
     retry_delay: Duration,
 ) {
     info!("Started database writer task with database at {}", db_url);
-    let mut failed_attempts = 0;
+    let mut failed_attempts: u32 = 0;
+    // The job the database did not take because the connection broke under it.
+    // It is kept here and written on the next connection, so a connection that
+    // comes and goes costs no job, but may store this one twice: an insert that
+    // went through just before the connection broke is written again, and
+    // nothing in the table tells the two rows apart.
+    let mut in_flight: Option<NewJobUpdate> = None;
     loop {
         if failed_attempts > 0 {
             if failed_attempts >= DISCARD_BACKLOG_AFTER_ATTEMPTS {
-                let discarded_jobs = discard_backlog(&receiver).await;
+                let mut discarded_jobs = discard_backlog(&receiver).await;
+                if in_flight.take().is_some() {
+                    // The database has not taken a job for a while now, so
+                    // the job kept for the next try goes the same way as the
+                    // ones waiting behind it. Holding on to it forever would
+                    // mean never getting to the jobs that come after it.
+                    discarded_jobs += 1;
+                }
                 debug!("discarded {} jobs from the database writer channel to avoid it becoming too full..", discarded_jobs);
             }
             task::sleep(retry_delay).await;
         }
 
-        if receiver.is_closed() && receiver.is_empty() {
+        if receiver.is_closed() && receiver.is_empty() && in_flight.is_none() {
             info!("Nobody sends jobs to the database anymore, stopping");
             return;
         }
@@ -86,32 +99,40 @@ pub async fn db_writer_task(
         let mut conn = match connect_and_migrate(db_url) {
             Some(conn) => conn,
             None => {
-                failed_attempts += 1;
+                failed_attempts = failed_attempts.saturating_add(1);
                 continue;
             }
         };
 
         loop {
-            let update = match receiver.recv().await {
-                Ok(update) => update,
-                Err(e) => {
-                    info!("Stopped writing jobs to the database: {}", e);
-                    return;
-                }
+            // A job that was in flight when the last connection broke is
+            // written first, before anything new is taken from the channel.
+            let job = match in_flight.take() {
+                Some(job) => job,
+                None => match receiver.recv().await {
+                    Ok(update) => NewJobUpdate::from(update),
+                    Err(e) => {
+                        info!("Stopped writing jobs to the database: {}", e);
+                        return;
+                    }
+                },
             };
 
-            let v: NewJobUpdate = update.into();
             if let Err(e) = diesel::insert_into(job_updates::table)
-                .values(&vec![v])
+                .values(&job)
                 .execute(&mut conn)
             {
                 if is_connection_error(&e) {
-                    error!("Lost the connection to the database while inserting a job, reconnecting: {}", e);
-                    // The connection worked until now, so this is the first
-                    // failed attempt of a new row of them: we wait once before
-                    // opening the next connection, and the counting above
-                    // takes over if that one fails too.
-                    failed_attempts = 1;
+                    error!("Lost the connection to the database while inserting a job, keeping the job for the next connection: {}", e);
+                    in_flight = Some(job);
+                    // One more failed attempt, on top of the ones before it.
+                    // Starting the count over here would keep it from ever
+                    // reaching the number of attempts after which the backlog
+                    // is thrown away, as long as it is the writing that fails
+                    // and not the connecting: a job that breaks the connection
+                    // every time would be tried forever, and nothing behind
+                    // it would be written.
+                    failed_attempts = failed_attempts.saturating_add(1);
                     break;
                 }
                 // Something is wrong with this job, so it is the only one we
@@ -120,7 +141,12 @@ pub async fn db_writer_task(
                     "Could not insert a job into the database, dropping it: {}",
                     e
                 );
+                continue;
             }
+
+            // A job went into the database, so whatever failed before it is
+            // over and the next failure starts counting from the beginning.
+            failed_attempts = 0;
         }
     }
 }
