@@ -161,3 +161,31 @@ async fn test_jobs_are_written_to_the_database() {
         rows[0].timestamp.and_utc().timestamp() + 30
     );
 }
+
+/// Nothing has gone wrong when the writer starts, so the first job is written
+/// right away instead of waiting out the delay between two attempts.
+#[async_std::test]
+async fn test_the_first_job_does_not_wait_for_the_retry_delay() {
+    let db_url = match test_database_url() {
+        Some(url) => url,
+        None => return,
+    };
+    let mut conn = connect(&db_url);
+    let pool = unique_name("pool");
+
+    // A delay so long that a writer waiting for it would make this test fail.
+    let retry_delay = Duration::from_secs(300);
+    let (sender, receiver) = async_channel::unbounded();
+    sender.send(real_block_job(&pool)).await.unwrap();
+    let url = db_url.clone();
+    task::spawn(async move { db_writer_task(receiver, &url, retry_delay).await });
+
+    let start = std::time::Instant::now();
+    while rows_of_pool(&mut conn, &pool).is_empty() {
+        assert!(
+            start.elapsed() < WAIT,
+            "the first job should be written without waiting for the retry delay"
+        );
+        task::sleep(Duration::from_millis(20)).await;
+    }
+}
