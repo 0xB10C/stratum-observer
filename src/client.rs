@@ -444,8 +444,8 @@ impl Client<'static> {
                 client_.send_authorize().await;
                 break;
             }
-            // The connection is already going away, so go straight into the
-            // wait-for-shutdown loop below.
+            // The connection is already going away, so go straight to
+            // waiting for the shutdown below.
             if client_.shutting_down {
                 break;
             }
@@ -464,25 +464,23 @@ impl Client<'static> {
             task::sleep(Duration::from_millis(100)).await;
         }
 
-        // Wait-for-shutdown loop
-        loop {
-            match receiver_shutdown.recv().await {
-                Ok(_) => {
-                    // Try to shut down the stream. On errors, do nothing - just terminate this client (and open a new one).
-                    let _ = arc_stream.shutdown(Shutdown::Both);
-                    // The caller connects again as soon as we return, so
-                    // wait here if the client asked for it - with the
-                    // connection already closed.
-                    let retry_delay = client.lock().await.retry_delay;
-                    if let Some(delay) = retry_delay {
-                        task::sleep(delay).await;
-                    }
-                    return;
+        // Wait for the client to be shut down, then close the connection. If
+        // the channel closes without a shutdown having been sent, we report
+        // that and return all the same.
+        match receiver_shutdown.recv().await {
+            Ok(_) => {
+                // Try to shut down the stream. On errors, do nothing - just terminate this client (and open a new one).
+                let _ = arc_stream.shutdown(Shutdown::Both);
+                // The caller connects again as soon as we return, so
+                // wait here if the client asked for it - with the
+                // connection already closed.
+                let retry_delay = client.lock().await.retry_delay;
+                if let Some(delay) = retry_delay {
+                    task::sleep(delay).await;
                 }
-                Err(e) => {
-                    error!("Shutdown receiver closed before receiving shutdown: {}", e);
-                    return;
-                }
+            }
+            Err(e) => {
+                error!("Shutdown receiver closed before receiving shutdown: {}", e);
             }
         }
     }
