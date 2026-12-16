@@ -131,16 +131,34 @@ pub struct JobUpdate<'a> {
 
 impl JobUpdate<'_> {
     pub fn raw_coinbase(&self) -> Vec<u8> {
-        let extranonce2 = vec![&0u8; self.extranonce2_size];
-        self.job
-            .coin_base1
-            .as_ref()
-            .into_iter()
-            .chain(self.extranonce1.as_ref().into_iter())
-            .chain(extranonce2.into_iter())
-            .chain(self.job.coin_base2.as_ref().into_iter())
-            .map(|b| *b)
-            .collect()
+        let coin_base1 = self.job.coin_base1.as_ref();
+        let extranonce1 = self.extranonce1.as_ref();
+        let coin_base2 = self.job.coin_base2.as_ref();
+
+        // The extranonce2 size comes from the pool. A size too large to put
+        // together panics here, rather than wrapping around to a shorter
+        // coinbase or aborting the process when the memory is not there.
+        let len = [
+            coin_base1.len(),
+            extranonce1.len(),
+            self.extranonce2_size,
+            coin_base2.len(),
+        ]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add);
+        let mut raw = Vec::new();
+        let reserved = len.is_some_and(|len| raw.try_reserve_exact(len).is_ok());
+        if !reserved {
+            panic!(
+                "a coinbase with an extranonce2 of {} bytes is too large to put together",
+                self.extranonce2_size
+            );
+        }
+        raw.extend_from_slice(coin_base1);
+        raw.extend_from_slice(extranonce1);
+        raw.resize(raw.len() + self.extranonce2_size, 0);
+        raw.extend_from_slice(coin_base2);
+        raw
     }
 
     pub fn coinbase(&self) -> Result<bitcoin::Transaction, ConsensusError> {
@@ -380,6 +398,27 @@ mod test {
         assert_eq!(encode_hex(&job.raw_coinbase()), COINBASE_RAW);
         let coinbase = job.coinbase().expect("the coinbase should deserialize");
         assert_eq!(coinbase.compute_txid().to_string(), COINBASE_TXID);
+    }
+
+    #[test]
+    #[should_panic(expected = "too large to put together")]
+    fn test_raw_coinbase_with_a_size_that_overflows() {
+        // Adding the parts to this size does not fit a usize. It must not
+        // wrap around to a short coinbase with the wrong bytes in it.
+        let mut job = real_block_job();
+        job.extranonce2_size = usize::MAX;
+        job.raw_coinbase();
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    #[should_panic(expected = "too large to put together")]
+    fn test_raw_coinbase_with_a_size_no_memory_holds() {
+        // Four exabytes: the length adds up, but no machine has the memory,
+        // which must not abort the whole process.
+        let mut job = real_block_job();
+        job.extranonce2_size = usize::MAX / 4;
+        job.raw_coinbase();
     }
 
     #[test]
