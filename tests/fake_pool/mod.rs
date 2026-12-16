@@ -81,6 +81,9 @@ pub enum Behaviour {
     /// Answer the configure, but never the subscribe: a pool that leaves a
     /// client waiting for the extranonce it needs to read jobs.
     NeverAnswerSubscribe,
+    /// Answer the subscribe first and the configure right after it, together.
+    /// The rest of the handshake is answered as [Behaviour::Stratum] does.
+    AnswerSubscribeFirst,
     /// Answer the subscribe with the given result value instead of the one a
     /// real pool sends, so a test can hand a client an answer it can not use.
     /// The rest of the handshake is answered as [Behaviour::Stratum] does.
@@ -235,6 +238,8 @@ fn answers(request: &json_rpc::StandardRequest, behaviour: &Behaviour) -> Vec<St
     let id = request.id;
     let configure = match behaviour {
         Behaviour::Stratum(configure) => *configure,
+        // The configure is answered along with the subscribe.
+        Behaviour::AnswerSubscribeFirst => Configure::Ignore,
         _ => Configure::Answer,
     };
     match request.method.as_str() {
@@ -247,6 +252,19 @@ fn answers(request: &json_rpc::StandardRequest, behaviour: &Behaviour) -> Vec<St
         },
         "mining.subscribe" => match behaviour {
             Behaviour::NeverAnswerSubscribe => vec![],
+            // A client sends the configure right before the subscribe, so
+            // the configure has the id before this one.
+            Behaviour::AnswerSubscribeFirst => vec![
+                line_of(&subscribe_response(
+                    id,
+                    EXTRANONCE1,
+                    &EXTRANONCE2_SIZE.to_string(),
+                )),
+                line_of(&format!(
+                    r#"{{"id":{},"error":null,"result":{{}}}}"#,
+                    id.saturating_sub(1)
+                )),
+            ],
             Behaviour::SubscribeResult(result) => vec![line_of(&format!(
                 r#"{{"id":{},"error":null,"result":{}}}"#,
                 id, result
