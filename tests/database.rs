@@ -13,7 +13,10 @@ use common::*;
 use diesel::prelude::*;
 use diesel_migrations::MigrationHarness;
 use std::time::Duration;
-use stratum_observer::database::{db_writer_task, DISCARD_BACKLOG_AFTER_ATTEMPTS, MIGRATIONS};
+use stratum_observer::database::{
+    connect_and_migrate, db_writer_task, DISCARD_BACKLOG_AFTER_ATTEMPTS, MIGRATIONS,
+    MIGRATION_LOCK_KEY, MIGRATION_LOCK_TIMEOUT,
+};
 use stratum_observer::schema::job_updates;
 use stratum_observer::types::{JobUpdate, NewJobUpdate, StoredJobUpdate};
 
@@ -907,6 +910,108 @@ async fn test_the_first_job_does_not_wait_for_the_retry_delay() {
         );
         task::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// The same database URL with another database name.
+fn url_with_database(db_url: &str, database: &str) -> String {
+    let (before, _) = db_url
+        .rsplit_once('/')
+        .expect("the database URL should name a database");
+    format!("{}/{}", before, database)
+}
+
+/// Two instances of the tool started together both run the migrations against
+/// a database that has none of the tables yet. Without a lock around the run
+/// they create the same tables at the same time and all but one of them fail.
+#[async_std::test]
+async fn test_migrations_running_next_to_each_other_all_work() {
+    let db_url = match test_database_url() {
+        Some(url) => url,
+        None => return,
+    };
+    let mut conn = connect(&db_url);
+    // A database of its own, because the one the other tests share has its
+    // tables already and the migrations would have nothing to do.
+    let fresh = unique_name("fresh").replace('-', "_");
+    diesel::sql_query(format!("CREATE DATABASE {fresh}"))
+        .execute(&mut conn)
+        .expect("creating a database for this test should work");
+    let fresh_url = url_with_database(&db_url, &fresh);
+
+    // More than two, because two of them may well take their turns by chance.
+    const INSTANCES: usize = 6;
+    let (done_sender, done_receiver) = std::sync::mpsc::channel();
+    for _ in 0..INSTANCES {
+        let url = fresh_url.clone();
+        let done = done_sender.clone();
+        // Plain threads, so all of them really are in the migrations at once.
+        std::thread::spawn(move || {
+            let _ = done.send(connect_and_migrate(&url).is_some());
+        });
+    }
+    drop(done_sender);
+
+    for instance in 0..INSTANCES {
+        let migrated = done_receiver
+            .recv_timeout(WAIT)
+            .unwrap_or_else(|e| panic!("instance {} should be done by now: {}", instance, e));
+        assert!(
+            migrated,
+            "the migrations of instance {} should have worked",
+            instance
+        );
+    }
+
+    let _ = diesel::sql_query(format!("DROP DATABASE {fresh}")).execute(&mut conn);
+}
+
+/// An instance that holds the lock of the migrations and never lets go of it,
+/// because it is stuck or because its connection hangs, must not keep the
+/// other instances waiting for it without a word. They give up after a while
+/// with an error, which the writer logs before it tries again later, and the
+/// first attempt after the lock is free works.
+#[async_std::test]
+async fn test_waiting_for_the_migration_lock_gives_up() {
+    let db_url = match test_database_url() {
+        Some(url) => url,
+        None => return,
+    };
+    let mut conn = connect(&db_url);
+    // A database of its own, because an advisory lock belongs to one database:
+    // holding it here leaves the writers of the other tests alone.
+    let fresh = unique_name("locked").replace('-', "_");
+    diesel::sql_query(format!("CREATE DATABASE {fresh}"))
+        .execute(&mut conn)
+        .expect("creating a database for this test should work");
+    let fresh_url = url_with_database(&db_url, &fresh);
+
+    let mut holder =
+        PgConnection::establish(&fresh_url).expect("the fresh database should be reachable");
+    diesel::sql_query("SELECT pg_advisory_lock($1)")
+        .bind::<diesel::sql_types::BigInt, _>(MIGRATION_LOCK_KEY)
+        .execute(&mut holder)
+        .expect("taking the lock of the migrations should work");
+
+    let (done_sender, done_receiver) = std::sync::mpsc::channel();
+    let url = fresh_url.clone();
+    std::thread::spawn(move || {
+        let _ = done_sender.send(connect_and_migrate(&url).is_some());
+    });
+    let migrated = done_receiver
+        .recv_timeout(MIGRATION_LOCK_TIMEOUT + WAIT)
+        .expect("waiting for the lock of the migrations should give up at some point");
+    assert!(
+        !migrated,
+        "the migrations should not have run while another instance held the lock"
+    );
+
+    drop(holder);
+    assert!(
+        connect_and_migrate(&fresh_url).is_some(),
+        "the migrations should run once the lock is free"
+    );
+
+    let _ = diesel::sql_query(format!("DROP DATABASE {fresh}")).execute(&mut conn);
 }
 
 #[async_std::test]
