@@ -232,13 +232,22 @@ impl JobUpdate<'_> {
     }
 
     pub fn coinbase(&self) -> Result<bitcoin::Transaction, ConsensusError> {
-        let result = bitcoin::consensus::deserialize(&self.raw_coinbase());
+        self.coinbase_from_raw(&self.raw_coinbase())
+    }
+
+    /// Read a coinbase that has already been put together, so a caller that
+    /// holds the bytes doesn't have to assemble them a second time.
+    fn coinbase_from_raw(
+        &self,
+        raw_coinbase: &[u8],
+    ) -> Result<bitcoin::Transaction, ConsensusError> {
+        let result = bitcoin::consensus::deserialize(raw_coinbase);
         if let Err(ref e) = result {
             warn!("failed to deserialize coinbase transaction with extranonce1={} extranonce2size={}: {} - rawtx={}",
                 encode_hex(self.extranonce1.as_ref()),
                 self.extranonce2_size,
                 e,
-                encode_hex(&self.raw_coinbase()),
+                encode_hex(raw_coinbase),
             );
         }
         result
@@ -260,7 +269,7 @@ impl JobUpdate<'_> {
         }
 
         let raw_coinbase = self.raw_coinbase();
-        match self.coinbase() {
+        match self.coinbase_from_raw(&raw_coinbase) {
             Ok(coinbase) => {
                 // A coinbase always has exactly one input, but a transaction
                 // without any inputs still deserializes, so don't trust the
