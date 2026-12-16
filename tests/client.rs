@@ -477,6 +477,42 @@ async fn the_client_hangs_up_once_the_connection_is_too_old() {
         .expect("the channel should still be open");
 }
 
+/// A pool that will not authorize us sends us no jobs, so there is nothing to
+/// wait for. The client used to stay on the connection until it reached its
+/// age, which hid the problem for ten minutes at a time. It hangs up right
+/// away now, but waits before it hands the pool back to the caller: the pool
+/// would only refuse us again, and might ban us for asking every few seconds.
+async fn a_pool_that_refuses_the_authorize(name: &str, response: &str) {
+    log_capture::start();
+    let server = FakePool::start(Behaviour::RefuseAuthorize(response.to_string())).await;
+    // No max lifetime: only the refusal itself can end this connection.
+    let (run, jobs) = start_client(pool(name, &server.address, None));
+
+    hangs_up_and_waits(&server, run).await;
+    no_job(&jobs).await;
+    assert!(
+        log_capture::logged(&format!(
+            "'{}' refused to authorize '{}': giving up on the connection and waiting 60s",
+            name, POOL_USER
+        )),
+        "the client should report that it was not authorized, and that it waits"
+    );
+}
+
+#[async_std::test]
+async fn a_pool_that_says_no_to_the_authorize_is_given_up_on() {
+    a_pool_that_refuses_the_authorize("Unwelcoming Pool", r#""error":null,"result":false"#).await;
+}
+
+#[async_std::test]
+async fn a_pool_that_answers_the_authorize_with_an_error_is_given_up_on() {
+    a_pool_that_refuses_the_authorize(
+        "Erroring Pool",
+        r#""error":{"code":24,"message":"Unauthorized worker","data":null},"result":null"#,
+    )
+    .await;
+}
+
 /// Once the client has stopped, nothing of it keeps running. The jobs channel
 /// closes as soon as the last task holding the client has ended, so it tells
 /// us whether one of them is still around.
