@@ -60,6 +60,7 @@
           <input type="text" id="input-connect-ws" class="form-control" placeholder="stratum-observer websocket" aria-label="stratum-observer websocket" value="wss://stratum.miningpool.observer/jobs" aria-describedby="button-connect-ws">
           <button class="btn btn-outline-secondary" type="button" id="button-connect-ws">connect</button>
         </div>
+        <div class="form-text" id="ws-status"></div>
       </section>
 
 
@@ -87,26 +88,84 @@
       const tbody = document.querySelector("tbody");
       const template = document.querySelector("#job_row");
       const current_jobs = new Map();
+      const firstReconnectDelay = 1000;
+      const maxReconnectDelay = 30000;
       let socket;
+      let websocketURLInUse = defaultWebsocketURL;
+      let reconnectDelay = firstReconnectDelay;
+      let reconnectTimer;
 
 
       window.onload = (event) => {
         connect(defaultWebsocketURL);
         periodicallyRedrawTimestamps();
-        buttonWebsocketConnect.addEventListener("click", () => {connect(inputWebsocketConnect.value)});
+        buttonWebsocketConnect.addEventListener("click", () => {
+          // someone asks for a connection now, so don't make them wait
+          // longer the next time it drops
+          reconnectDelay = firstReconnectDelay;
+          connect(inputWebsocketConnect.value);
+        });
       };
 
+      function setStatus(text) {
+        const status = document.getElementById("ws-status");
+        if (status) {
+          status.textContent = text;
+        }
+      }
+
+      // Without a connection we don't know which jobs are current, so we
+      // show none rather than old ones that look live.
+      function clearJobs() {
+        current_jobs.clear();
+        tbody.textContent = "";
+      }
+
       function connect(websocketURL) {
+        websocketURLInUse = websocketURL;
+        clearTimeout(reconnectTimer);
         console.log("connecting to websocket", websocketURL)
         // if websocket is not closed, close it before opening a new one
         if (socket && socket.readyState != 3) {
+          // we are closing this one on purpose, so don't reconnect it
+          socket.onclose = null;
           socket.close();
         }
-        current_jobs.clear();
-        socket = new WebSocket(websocketURL);
+        clearJobs();
+        setStatus("connecting to " + websocketURL + "...");
+        try {
+          socket = new WebSocket(websocketURL);
+        } catch (e) {
+          // a URL the browser can't use; trying it again won't help
+          socket = undefined;
+          setStatus("could not connect to " + websocketURL + ": " + e.message);
+          return;
+        }
+        socket.onopen = () => {
+          setStatus("connected to " + websocketURL);
+        };
         socket.onmessage = (event) => {
-          let job = JSON.parse(event.data)
+          // Only a connection that brought us something counts as working.
+          // A server that accepts and then closes right away is tried again
+          // with a growing delay, not every second.
+          reconnectDelay = firstReconnectDelay;
+          let job;
+          try {
+            job = JSON.parse(event.data)
+          } catch (e) {
+            console.warn("ignoring a message that is not JSON", e);
+            return;
+          }
           handleNewJob(job)
+        };
+        // The connection drops for all sorts of reasons: the observer restarts,
+        // a proxy times us out, the network hiccups. Without reconnecting, the
+        // page just stops updating while still showing jobs that are long gone.
+        socket.onclose = () => {
+          clearJobs();
+          setStatus("disconnected, trying again in " + Math.round(reconnectDelay / 1000) + "s");
+          reconnectTimer = setTimeout(() => connect(websocketURLInUse), reconnectDelay);
+          reconnectDelay = Math.min(reconnectDelay * 2, maxReconnectDelay);
         };
       }
 
