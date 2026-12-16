@@ -10,7 +10,8 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 use stratum_observer::types::{JobUpdate, JobUpdateJson};
 use stratum_observer::websocket::{
-    websocket_sender_task, websocket_sender_task_with_listener, JOB_QUEUE_CAPACITY,
+    websocket_sender_task, websocket_sender_task_with_listener,
+    websocket_sender_task_with_listener_and_limit, JOB_QUEUE_CAPACITY, MAX_CLIENT_CONNECTIONS,
 };
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::WebSocket;
@@ -950,11 +951,14 @@ async fn test_quiet_connections_do_not_starve_the_server() {
 
     // More quiet connections than there are threads to run the async tasks
     // on, so that a server that waits for them on those threads has none
-    // left.
+    // left. On a machine with a great many cores, stay below the limit on
+    // the clients served at the same time, so that there is a place left for
+    // the real client below.
     let quiet_connections = (2 * std::thread::available_parallelism()
         .map(|threads| threads.get())
         .unwrap_or(4))
-    .max(8);
+    .max(8)
+    .min(MAX_CLIENT_CONNECTIONS - 8);
     let quiet: Vec<TcpStream> = (0..quiet_connections)
         .map(|_| TcpStream::connect(addr).expect("connecting should work"))
         .collect();
@@ -1218,5 +1222,82 @@ async fn test_a_client_that_cannot_keep_up_is_hung_up_on() {
             Ok(Err(_)) => break,
             _ => panic!("the server should hang up on a client that cannot keep up"),
         }
+    }
+}
+
+/// Connects a real client and returns the jobs the server sends it right
+/// away, or nothing at all when the server did not serve it.
+fn served_jobs(addr: SocketAddr) -> Option<Vec<Value>> {
+    let stream = TcpStream::connect(addr).expect("connecting should work");
+    // Every wait of this client is bounded, so that a server that stops
+    // answering fails a test instead of hanging it.
+    stream
+        .set_read_timeout(Some(WAIT))
+        .expect("a read timeout on the connection");
+    let (mut websocket, _) = tungstenite::client(format!("ws://{}", addr), stream).ok()?;
+    websocket
+        .get_ref()
+        .set_read_timeout(Some(QUIET))
+        .expect("a read timeout on the connection");
+    let start = Instant::now();
+    let mut jobs = Vec::new();
+    while let Ok(message) = websocket.read() {
+        if let tungstenite::Message::Text(msg) = message {
+            jobs.push(serde_json::from_str(&msg).expect("every message should be JSON"));
+        }
+        // A server that keeps sending something, pings for example, fails
+        // the test instead of keeping it from ever ending.
+        assert!(start.elapsed() < WAIT, "the server should go quiet");
+    }
+    Some(jobs)
+}
+
+/// Every client takes up a thread and a file descriptor, so only so many of
+/// them are served at the same time. Without a limit, opening connections is
+/// enough to use up both.
+#[async_std::test]
+async fn test_only_so_many_clients_are_served_at_once() {
+    const LIMIT: usize = 4;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("binding a free port should work");
+    let addr = listener.local_addr().expect("the port that was picked");
+    let (sender, receiver) = async_channel::unbounded();
+    task::spawn(websocket_sender_task_with_listener_and_limit(
+        receiver, listener, LIMIT,
+    ));
+    let pool = unique_name("pool");
+    sender.send(real_block_job(&pool)).await.unwrap();
+
+    // Connections that take up a place each. They are counted from the
+    // moment the server takes them on, before the websocket is even open.
+    let taken: Vec<TcpStream> = (0..LIMIT)
+        .map(|_| TcpStream::connect(addr).expect("connecting should work"))
+        .collect();
+
+    // Once the limit is reached, a new client is hung up on right away.
+    let start = Instant::now();
+    while served_jobs(addr).is_some() {
+        assert!(
+            start.elapsed() < WAIT,
+            "the server should hang up on a client over the limit of {}",
+            LIMIT
+        );
+    }
+
+    // And once the connections are gone, clients are served again.
+    drop(taken);
+    let start = Instant::now();
+    loop {
+        if let Some(jobs) = served_jobs(addr) {
+            if jobs
+                .iter()
+                .any(|job| job["pool_name"] == Value::from(pool.as_str()))
+            {
+                break;
+            }
+        }
+        assert!(
+            start.elapsed() < WAIT,
+            "the server should serve a client again once a place is free"
+        );
     }
 }
