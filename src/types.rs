@@ -130,6 +130,15 @@ pub struct JobUpdate<'a> {
 }
 
 impl JobUpdate<'_> {
+    /// The coinbase transaction of this job without its witness, put back
+    /// together from the two parts the pool sent, the extranonce1 it handed to
+    /// our connection and an extranonce2 filled with zero bytes.
+    ///
+    /// This is not the coinbase of a block anyone mines. The miner picks the
+    /// extranonce2 and we never learn which value it used. Every other
+    /// connection to the pool gets another extranonce1, and some pools put
+    /// something of the user into the two parts as well. So the txid of what
+    /// this returns is not the txid of any mined transaction.
     pub fn raw_coinbase(&self) -> Vec<u8> {
         let extranonce2 = vec![&0u8; self.extranonce2_size];
         self.job
