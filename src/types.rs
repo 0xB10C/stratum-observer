@@ -331,15 +331,6 @@ impl JobUpdate<'_> {
         let array: [u8; 32] = h.try_into().expect("prev_hash should always be 32 byte");
         bitcoin::BlockHash::from_raw_hash(*Hash::from_bytes_ref(&array))
     }
-
-    pub fn time_connected_seconds(&self) -> i64 {
-        (Utc::now() - self.time_connected).num_seconds()
-    }
-
-    /// Age of the JobUpdate in seconds.
-    pub fn age(&self) -> i64 {
-        (Utc::now() - self.timestamp).num_seconds()
-    }
 }
 
 #[cfg(test)]
@@ -392,7 +383,6 @@ mod test {
     use super::test_support::*;
     use super::*;
     use crate::utils::decode_hex;
-    use chrono::TimeDelta;
 
     /// A coinbase that holds no inputs at all. Such a transaction deserializes
     /// fine, even though a real coinbase always has exactly one input. Taken
@@ -810,25 +800,5 @@ mod test {
         assert_eq!(row.coinbase_value, COINBASE_VALUE as i64);
         assert_eq!(row.coinbase_height, BLOCK_HEIGHT as i64);
         assert_eq!(row.coinbase_output_count, COINBASE_OUTPUT_COUNT);
-    }
-
-    #[test]
-    fn test_age_and_time_connected_seconds() {
-        let mut job = real_block_job();
-        let now = Utc::now();
-        job.timestamp = now;
-        job.time_connected = now;
-        assert_eq!(job.age(), 0);
-        assert_eq!(job.time_connected_seconds(), 0);
-
-        job.timestamp = now - TimeDelta::seconds(5);
-        job.time_connected = now - TimeDelta::seconds(90);
-        // Some time passes while the test runs, so allow for a second of slack.
-        assert!((5..=6).contains(&job.age()), "age was {}", job.age());
-        assert!(
-            (90..=91).contains(&job.time_connected_seconds()),
-            "time connected was {}",
-            job.time_connected_seconds()
-        );
     }
 }
