@@ -7,6 +7,7 @@
 
 mod common;
 
+use async_std::future::timeout;
 use async_std::task;
 use common::*;
 use diesel::prelude::*;
@@ -363,4 +364,31 @@ async fn test_the_first_job_does_not_wait_for_the_retry_delay() {
         );
         task::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[async_std::test]
+async fn test_closed_job_channel_stops_the_writer() {
+    let db_url = match test_database_url() {
+        Some(url) => url,
+        None => return,
+    };
+    let mut conn = connect(&db_url);
+    let pool = unique_name("pool");
+
+    let (sender, receiver) = async_channel::unbounded();
+    sender.send(real_block_job(&pool)).await.unwrap();
+    // Nobody sends jobs anymore, for example because the main task stopped.
+    drop(sender);
+
+    // The writer runs in this test rather than in a task of its own, so a
+    // panic in the writer fails the test.
+    timeout(WAIT, db_writer_task(receiver, &db_url, RETRY_DELAY))
+        .await
+        .expect("the writer should stop once nobody sends jobs anymore");
+
+    assert_eq!(
+        rows_of_pool(&mut conn, &pool).len(),
+        1,
+        "the job that was still queued should have been written before the writer stopped"
+    );
 }
