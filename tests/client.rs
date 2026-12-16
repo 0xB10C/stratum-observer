@@ -1,0 +1,254 @@
+//! Tests that run the stratum client against a fake pool.
+
+mod fake_pool;
+
+use async_channel::{unbounded, Receiver};
+use async_std::future::timeout;
+use async_std::net::TcpListener;
+use async_std::task;
+use fake_pool::{Behaviour, Configure, FakePool};
+use std::future::{poll_fn, Future};
+use std::task::Poll;
+use std::time::Duration;
+use stratum_observer::client::Client;
+use stratum_observer::types::{JobUpdate, Pool};
+use stratum_observer::utils::encode_hex;
+use sv1_api::json_rpc;
+
+const POOL_USER: &str = "test.worker";
+const POOL_PASSWORD: &str = "a password";
+
+/// How long a test waits for something that should happen right away.
+const SOON: Duration = Duration::from_secs(10);
+
+fn pool(name: &str, endpoint: &str, max_lifetime: Option<u32>) -> Pool {
+    Pool {
+        name: name.to_string(),
+        endpoint: endpoint.to_string(),
+        user: POOL_USER.to_string(),
+        password: Some(POOL_PASSWORD.to_string()),
+        max_lifetime,
+    }
+}
+
+/// Starts a client against the given pool in the background and hands back the
+/// end of the channel the jobs arrive on.
+fn run_client(pool: Pool) -> Receiver<JobUpdate<'static>> {
+    let (job_sender, job_receiver) = unbounded();
+    task::spawn(async move {
+        Client::run(&pool, job_sender).await;
+    });
+    job_receiver
+}
+
+/// Waits for the next request the client sends to the pool.
+async fn next_request(server: &FakePool) -> json_rpc::StandardRequest {
+    let line = timeout(SOON, server.requests.recv())
+        .await
+        .expect("the client should send a request before the timeout")
+        .expect("the request channel should still be open");
+    serde_json::from_str(&line)
+        .unwrap_or_else(|e| panic!("the client should send a stratum request: {} - {}", e, line))
+}
+
+/// Waits for the next job the client hands on.
+async fn next_job(jobs: &Receiver<JobUpdate<'static>>) -> JobUpdate<'static> {
+    timeout(SOON, jobs.recv())
+        .await
+        .expect("a job should arrive before the timeout")
+        .expect("the job channel should still be open")
+}
+
+#[async_std::test]
+async fn a_job_from_the_pool_becomes_a_job_update() {
+    let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
+    let jobs = run_client(pool("Fake Pool", &server.address, Some(15)));
+
+    let job = next_job(&jobs).await;
+    assert_eq!(job.pool.name, "Fake Pool");
+    // The extranonce1 and its size come from the subscribe answer, the rest
+    // from the job itself.
+    assert_eq!(encode_hex(job.extranonce1.as_ref()), fake_pool::EXTRANONCE1);
+    assert_eq!(job.extranonce2_size, fake_pool::EXTRANONCE2_SIZE);
+    assert_eq!(job.job.job_id, fake_pool::JOB_ID);
+    assert!(job.job.clean_jobs);
+    assert_eq!(job.job.version.0, fake_pool::HEADER_VERSION);
+    assert_eq!(job.job.bits.0, fake_pool::HEADER_BITS);
+    assert_eq!(job.job.time.0, fake_pool::HEADER_TIME);
+    assert_eq!(job.job.merkle_branch.len(), 2);
+
+    // The two coinbase parts plus the extranonces add up to a coinbase we can
+    // read the height, the tag and the payout from.
+    assert!(job.coinbase().is_ok(), "the coinbase should deserialize");
+    let coinbase = job.coinbase_info();
+    assert_eq!(coinbase.height, fake_pool::COINBASE_HEIGHT);
+    assert_eq!(coinbase.tag, fake_pool::COINBASE_TAG);
+    assert_eq!(coinbase.value_sum, fake_pool::COINBASE_VALUE);
+    assert_eq!(coinbase.output_count, fake_pool::COINBASE_OUTPUT_COUNT);
+}
+
+#[async_std::test]
+async fn the_client_configures_subscribes_and_authorizes() {
+    let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
+    // Hold on to the jobs, so the client has somewhere to send them.
+    let _jobs = run_client(pool("Fake Pool", &server.address, Some(15)));
+
+    let configure = next_request(&server).await;
+    assert_eq!(configure.method, "mining.configure");
+
+    let subscribe = next_request(&server).await;
+    assert_eq!(subscribe.method, "mining.subscribe");
+    assert_eq!(
+        subscribe.params,
+        serde_json::json!(["stratum-observer"]),
+        "the client should name itself when subscribing"
+    );
+
+    let authorize = next_request(&server).await;
+    assert_eq!(authorize.method, "mining.authorize");
+    assert_eq!(
+        authorize.params,
+        serde_json::json!([POOL_USER, POOL_PASSWORD]),
+        "the client should authorize with the user and password of the pool"
+    );
+
+    assert!(
+        configure.id < subscribe.id && subscribe.id < authorize.id,
+        "every request should have its own, growing id, got {}, {} and {}",
+        configure.id,
+        subscribe.id,
+        authorize.id
+    );
+}
+
+/// `mining.configure` is optional, so a pool may not answer it at all. The
+/// client has to carry on regardless.
+#[async_std::test]
+async fn a_pool_that_ignores_the_configure_still_gets_a_job_through() {
+    let server = FakePool::start(Behaviour::Stratum(Configure::Ignore)).await;
+    let jobs = run_client(pool("Quiet Pool", &server.address, Some(15)));
+
+    let job = next_job(&jobs).await;
+    assert_eq!(job.job.job_id, fake_pool::JOB_ID);
+    assert_eq!(encode_hex(job.extranonce1.as_ref()), fake_pool::EXTRANONCE1);
+}
+
+#[async_std::test]
+async fn the_client_gives_up_when_the_pool_closes_the_connection() {
+    let server = FakePool::start(Behaviour::CloseImmediately).await;
+    // No max lifetime, so the closed connection is the only thing that can
+    // end this run. Waiting for the lifetime would take minutes.
+    let pool = pool("Rude Pool", &server.address, None);
+    let (job_sender, _jobs) = unbounded();
+
+    timeout(Duration::from_secs(5), Client::run(&pool, job_sender))
+        .await
+        .expect("the client should notice that the pool closed the connection");
+}
+
+/// A pool that hangs up on a connection it has been serving. Nothing more is
+/// sent on it afterwards, so only the closed connection itself can tell the
+/// client to stop.
+///
+/// This test passes with the old reader, too: the moment in which another task
+/// holds the client is too short to hit here. The unit test
+/// `the_client_is_shut_down_even_while_it_is_busy` is the one that guards the
+/// fix; this one shows the whole client stopping on a closed connection.
+#[async_std::test]
+async fn the_client_gives_up_when_the_pool_hangs_up_on_a_working_connection() {
+    let server = FakePool::start(Behaviour::CloseAfterHandshake).await;
+    // No max lifetime and no job timeout to fall back on: waiting for either
+    // would take minutes.
+    let pool = pool("Fickle Pool", &server.address, None);
+    let (job_sender, jobs) = unbounded();
+
+    let run = task::spawn(async move { Client::run(&pool, job_sender).await });
+    // The job the pool sent before hanging up still gets through.
+    let job = next_job(&jobs).await;
+    assert_eq!(job.job.job_id, fake_pool::JOB_ID);
+
+    timeout(Duration::from_secs(5), run)
+        .await
+        .expect("the client should notice that the pool hung up");
+}
+
+#[async_std::test]
+async fn the_client_hangs_up_once_the_connection_is_too_old() {
+    let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
+    let pool = pool("Short Lived", &server.address, Some(1));
+    let (job_sender, _jobs) = unbounded();
+
+    timeout(Duration::from_secs(5), Client::run(&pool, job_sender))
+        .await
+        .expect("the client should hang up once the connection reached its age");
+
+    timeout(SOON, server.client_gone.recv())
+        .await
+        .expect("the pool should see the connection go away")
+        .expect("the channel should still be open");
+}
+
+/// How a client run against a port that refuses the first connection ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Retry {
+    /// The client returned instead of trying again.
+    GaveUp,
+    /// The client connected again once the port was listening.
+    CameBack,
+    /// Another socket took the port before the test could listen on it.
+    PortTaken,
+}
+
+/// Runs a client against a port nothing listens on, starts listening on the
+/// port once the client's first attempt was refused, and waits for the client
+/// to come back.
+async fn refuse_then_listen() -> Retry {
+    let address = fake_pool::closed_address().await;
+    let pool = pool("Closed Port", &address, None);
+    let (job_sender, _jobs) = unbounded();
+
+    let mut client = Box::pin(Client::run(&pool, job_sender));
+    let mut pool_side = Box::pin(async {
+        task::sleep(Duration::from_millis(200)).await;
+        let listener = match TcpListener::bind(&address).await {
+            Ok(listener) => listener,
+            Err(_) => return Retry::PortTaken,
+        };
+        timeout(SOON, listener.accept())
+            .await
+            .expect("the client should try the pool again before the timeout")
+            .expect("the fake pool should be able to accept the connection");
+        Retry::CameBack
+    });
+
+    // The client is polled first. Its first poll makes the connect call, so
+    // the first attempt is over before the pool side starts listening.
+    poll_fn(|cx| {
+        if client.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Retry::GaveUp);
+        }
+        pool_side.as_mut().poll(cx)
+    })
+    .await
+}
+
+#[async_std::test]
+async fn the_client_keeps_trying_a_pool_that_refuses_the_connection() {
+    // The port is free while the client's first attempt is refused, so another
+    // socket may take it before the test listens on it. Then the test starts
+    // over on another port.
+    for _ in 0..10 {
+        match refuse_then_listen().await {
+            Retry::PortTaken => continue,
+            outcome => {
+                assert_eq!(
+                    outcome,
+                    Retry::CameBack,
+                    "the client should keep trying to reach the pool instead of returning"
+                );
+                return;
+            }
+        }
+    }
+    panic!("another socket took the port every time the test tried");
+}
