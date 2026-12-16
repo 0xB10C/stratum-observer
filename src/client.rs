@@ -28,6 +28,16 @@ const USER_AGENT: &str = "stratum-observer";
 const STRATUM_JOB_TIMEOUT_SECONDS: u64 = 60;
 /// The default max lifetime of a connection to a stratum server.
 const STRATUM_CONNECTION_MAX_LIFETIME_SECONDS: u32 = 590; // just below 10 minutes as some pools disconnect after 10 minutes
+/// The largest extranonce2 we take from a pool, in bytes. Pools ask for four
+/// or eight bytes, and both the extranonce1 and the extranonce2 have to fit
+/// into the input script of the coinbase next to the block height and the tag
+/// of the pool, so 32 bytes is already far more than any pool asks for. The
+/// library we read stratum with does not take an extranonce1 of more than 32
+/// bytes either: it panics on one while reading the message. The database and
+/// websocket tasks build the coinbase of every job (in src/types.rs) with an
+/// extranonce2 of the size a pool claims to want, so every job costs them at
+/// least that many bytes.
+const MAX_EXTRANONCE2_SIZE: usize = 32;
 /// How long to wait before handing a pool whose address we could not work out
 /// back to the caller, so it doesn't retry in a tight loop.
 const ENDPOINT_RETRY_DELAY_SECONDS: u64 = 3;
@@ -94,6 +104,9 @@ pub struct Client<'a> {
     version_rolling_mask: Option<HexU32Be>,
     version_rolling_min_bit: Option<HexU32Be>,
     status: ClientStatus,
+    /// Whether the pool has handed out the extranonce we build the coinbases
+    /// of its jobs with. Until it has, the client only holds placeholders.
+    subscribed: bool,
     last_notify: Option<server_to_client::Notify<'a>>,
     sent_authorize_request: Vec<(u64, String)>, // (id, user_name)
     authorized: Vec<String>,
@@ -129,6 +142,7 @@ impl Client<'static> {
             version_rolling_mask: None,
             version_rolling_min_bit: None,
             status: ClientStatus::Init,
+            subscribed: false,
             last_notify: None,
             sent_authorize_request: vec![],
             authorized: vec![],
@@ -454,6 +468,30 @@ impl Client<'static> {
 }
 
 impl<'a> Client<'a> {
+    /// Whether the size a pool wants the extranonce2 to have is one we can
+    /// work with. There is nothing to carry on with from a size we do not
+    /// believe: keeping the one we have would make us report coinbases that
+    /// differ from the ones being mined, and taking the new one over would
+    /// make us allocate it for every job. So we give up on the connection and
+    /// let the caller open a new one.
+    fn extranonce2_size_is_plausible(&mut self, size: usize, message: &str) -> bool {
+        if size <= MAX_EXTRANONCE2_SIZE {
+            return true;
+        }
+        warn!(
+            "'{}' asked for an extranonce2 of {} bytes in {}, more than the {} bytes we take from a pool: giving up on the connection",
+            self.pool.name, size, message, MAX_EXTRANONCE2_SIZE
+        );
+        // We do not know what the pool builds its coinbases with any more, so
+        // no job of this connection can be reported, not even one that is
+        // still waiting to be handled: none of the lines queued behind this
+        // one is.
+        self.subscribed = false;
+        self.shutdown();
+        while self.receiver_incoming.try_recv().is_ok() {}
+        false
+    }
+
     /// Stops the client: the tasks around the connection wind down and
     /// [Client::run] returns, so the caller can open a new connection. Takes
     /// no await, so the message handlers can call it too.
@@ -486,6 +524,11 @@ impl<'a> IsClient<'a> for Client<'a> {
         &mut self,
         conf: &mut server_to_client::SetExtranonce,
     ) -> Result<(), Error<'a>> {
+        // Refusing the new extranonce takes nothing more than not applying it:
+        // the client has given up on the connection by then.
+        if !self.extranonce2_size_is_plausible(conf.extra_nonce2_size, "mining.set_extranonce") {
+            return Ok(());
+        }
         // These replace what the pool handed out when we subscribed. Every
         // coinbase from the next job on is built with them, so we have to take
         // them over - sticking to the old ones would make the coinbases we
@@ -510,6 +553,20 @@ impl<'a> IsClient<'a> for Client<'a> {
     }
 
     fn handle_notify(&mut self, notify: server_to_client::Notify<'a>) -> Result<(), Error<'a>> {
+        // The coinbase of a job can only be put back together with the
+        // extranonce the pool hands out when we subscribe. Before that answer
+        // the client holds placeholders, and a pool that happens to use an
+        // extranonce of the same shape would leave us with rows that look
+        // perfectly healthy while naming an extranonce nobody mined with. So
+        // we drop the job, and we do not let it count as a job either: a pool
+        // must not be able to hold a connection open with jobs we throw away.
+        if !self.subscribed {
+            warn!(
+                "'{}' sent a job before handing out an extranonce: dropping the job",
+                self.pool.name
+            );
+            return Ok(());
+        }
         self.time_last_notify = Some(Instant::now());
         self.last_notify = Some(notify.clone());
         let job_update = JobUpdate {
@@ -546,8 +603,22 @@ impl<'a> IsClient<'a> for Client<'a> {
 
     fn handle_subscribe(
         &mut self,
-        _subscribe: &server_to_client::Subscribe<'a>,
+        subscribe: &server_to_client::Subscribe<'a>,
     ) -> Result<(), Error<'a>> {
+        // Only an error keeps the library from applying the answer, and with
+        // it a size we do not believe. The error is logged as a message we
+        // could not handle, right after the warning that says why.
+        if !self.extranonce2_size_is_plausible(
+            subscribe.extra_nonce2_size,
+            "the answer to our subscribe",
+        ) {
+            return Err(Error::IncorrectClientStatus(
+                "mining.subscribe with an extranonce2 size we do not take".to_string(),
+            ));
+        }
+        // The library applies the extranonce of the answer as soon as we
+        // return, so from here on the client can report jobs.
+        self.subscribed = true;
         Ok(())
     }
 
@@ -883,6 +954,26 @@ mod tests {
         let reported = IsClient::last_notify(&h.client).expect("the last job is reported");
         assert_eq!(reported.job_id, "job1");
         assert_eq!(reported.version, HexU32Be(0x20000000));
+    }
+
+    /// A job that arrives before the pool answered the subscribe is dropped:
+    /// the only extranonce the client could record it with is the placeholder
+    /// it starts out with, which nobody is mining with.
+    #[test]
+    fn a_notify_before_the_subscribe_response_is_dropped() {
+        let mut h = harness();
+        h.client.status = ClientStatus::Configured;
+
+        h.client
+            .handle_message(message(NOTIFY))
+            .expect("a notify should be handled");
+
+        assert!(h.job_receiver.is_empty(), "no job should be recorded");
+        // A job we throw away is not a job the pool sent us, so it must not
+        // keep the connection alive either.
+        assert!(h.client.time_last_notify.is_none());
+        assert!(h.client.last_notify.is_none());
+        assert!(!h.client.shutting_down);
     }
 
     /// Handing on the jobs is the whole point of the connection, so a client

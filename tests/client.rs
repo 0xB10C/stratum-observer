@@ -208,6 +208,67 @@ async fn a_new_extranonce_is_used_for_the_jobs_that_follow() {
     assert_eq!(second.extranonce2_size, 2);
 }
 
+/// A real extranonce2 is a handful of bytes. A pool that asks for more than
+/// the client takes from a pool must not get a job recorded with it: every
+/// coinbase the client reports is built by allocating that many bytes.
+#[async_std::test]
+async fn an_implausible_extranonce_size_in_the_subscribe_answer_is_refused() {
+    log_capture::start();
+    let name = "Greedy Subscribe";
+    let server = FakePool::start(Behaviour::SubscribeResult(format!(
+        r#"[[["mining.notify","abc"]],"f11f9113",{}]"#,
+        1u64 << 40
+    )))
+    .await;
+    // No max lifetime: nothing but the answer itself can end this run.
+    let (run, jobs) = start_client(pool(name, &server.address, None));
+
+    run_returns(run).await;
+    no_job(&jobs).await;
+    assert!(
+        log_capture::logged(&format!("'{}' asked for an extranonce2 of", name)),
+        "the client should report the size it refused"
+    );
+}
+
+/// A pool can hand out a new extranonce in the middle of a session, with a new
+/// size for the extranonce2 - which is just as unbelievable there.
+#[async_std::test]
+async fn an_implausible_extranonce_size_from_a_set_extranonce_is_refused() {
+    log_capture::start();
+    let name = "Greedy Extranonce";
+    let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
+    // No max lifetime: nothing but the new extranonce can end this run.
+    let (run, jobs) = start_client(pool(name, &server.address, None));
+    let first = next_job(&jobs).await;
+    assert_eq!(first.extranonce2_size, fake_pool::EXTRANONCE2_SIZE);
+
+    server
+        .send(&fake_pool::set_extranonce(
+            "aabbccddee",
+            &(1u64 << 40).to_string(),
+        ))
+        .await;
+    server.send(&fake_pool::notify()).await;
+
+    no_job(&jobs).await;
+    run_returns(run).await;
+    assert!(
+        log_capture::logged(&format!("'{}' asked for an extranonce2 of", name)),
+        "the client should report the size it refused"
+    );
+    // That is all it reports: the job behind the new extranonce goes with the
+    // connection, and nothing is ignored.
+    assert!(
+        !log_capture::logged(&format!("'{}' sent a job before", name)),
+        "the job that came after the refused extranonce should not be handled"
+    );
+    assert!(
+        !log_capture::logged(&format!("could not handle '{}'", name)),
+        "the refused extranonce should not be reported as ignored"
+    );
+}
+
 #[async_std::test]
 async fn the_client_configures_subscribes_and_authorizes() {
     let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
@@ -252,6 +313,36 @@ async fn a_pool_that_ignores_the_configure_still_gets_a_job_through() {
     let job = next_job(&jobs).await;
     assert_eq!(job.job.job_id, fake_pool::JOB_ID);
     assert_eq!(encode_hex(job.extranonce1.as_ref()), fake_pool::EXTRANONCE1);
+}
+
+/// Both the extranonce1 and the size of the extranonce2 come out of the answer
+/// to the subscribe, and the coinbase of a job can not be put back together
+/// without them. Until that answer arrives the client only holds placeholders,
+/// so a job that comes in early would be recorded with made up values - and a
+/// pool whose extranonce happens to have the same shape would leave rows that
+/// look perfectly healthy.
+#[async_std::test]
+async fn a_job_before_the_subscribe_answer_is_not_recorded() {
+    log_capture::start();
+    let name = "Early Job";
+    let server = FakePool::start(Behaviour::NeverAnswerSubscribe).await;
+    // No max lifetime, so nothing hurries the connection along.
+    let (run, jobs) = start_client(pool(name, &server.address, None));
+    // Wait until the client has asked for the extranonce it is missing.
+    loop {
+        if next_request(&server).await.method == "mining.subscribe" {
+            break;
+        }
+    }
+
+    server.send(&fake_pool::notify()).await;
+
+    no_job(&jobs).await;
+    assert!(
+        log_capture::logged(&format!("'{}' sent a job before", name)),
+        "the client should report the job it dropped"
+    );
+    drop(run);
 }
 
 /// The jobs are the whole point of a connection, so a client whose jobs go
