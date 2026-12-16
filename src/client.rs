@@ -24,6 +24,22 @@ use sv1_api::{
 };
 
 const USER_AGENT: &str = "stratum-observer";
+/// The longest line we take from a pool, in bytes, not counting the `\n` or
+/// `\r\n` that ends it. The longest line a pool sends is a job: two parts of
+/// a coinbase transaction and a merkle branch, in hex. That is a kilobyte or
+/// two for most pools, but a pool that pays many miners right from the
+/// coinbase sends coinbase parts of tens of kilobytes, and a longer line costs
+/// us the connection - the next one would fail the same way, and we would
+/// lose the pool for good. So the limit sits far above any real job. It still
+/// bounds what a pool can make us hold: ten lines queued for handling, one on
+/// its way into the queue and one being handled, so about a dozen times the
+/// limit per connection. Bytes that are not UTF-8 each become a replacement
+/// character of three bytes, so a line of them can take up to three times as
+/// much.
+const MAX_LINE_LENGTH_BYTES: usize = 1024 * 1024;
+/// How much we read from a connection at a time, in bytes. A long line takes
+/// several reads, and one read can hold several lines.
+const READ_CHUNK_BYTES: usize = 8192;
 /// The default no-job timeout in seconds.
 const STRATUM_JOB_TIMEOUT_SECONDS: u64 = 60;
 /// How long we wait for a pool to answer our subscribe. A pool that has taken
@@ -101,6 +117,61 @@ fn shortened(line: &str) -> String {
 fn extranonce_from_hex<'a>(hex: &str) -> Extranonce<'a> {
     let data = utils::decode_hex(hex).unwrap();
     Extranonce::try_from(data).expect("Failed to convert hex to U256")
+}
+
+/// A pool sent a line longer than we take.
+#[derive(Debug, PartialEq, Eq)]
+struct LineTooLong;
+
+/// Puts the lines a pool sends back together from what we read off the
+/// connection. It takes the bytes one at a time, so a pool can not make us
+/// hold on to a line that has no end.
+struct LineBuffer {
+    line: Vec<u8>,
+    max_line_bytes: usize,
+}
+
+impl LineBuffer {
+    fn new(max_line_bytes: usize) -> LineBuffer {
+        LineBuffer {
+            line: Vec::new(),
+            max_line_bytes,
+        }
+    }
+
+    /// Takes the next byte from the pool. Hands back the line once the byte
+    /// ends it, without the `\n` or `\r\n` it ended with, and an error as soon
+    /// as the line is longer than we take, not counting its end. A line that
+    /// is not UTF-8 is handed on with replacement characters in it, for the
+    /// stratum parser to make of it what it can.
+    fn push(&mut self, byte: u8) -> Result<Option<String>, LineTooLong> {
+        if byte == b'\n' {
+            return Ok(Some(self.take_line()));
+        }
+        self.line.push(byte);
+        // A `\r` may yet turn out to be part of the end of the line.
+        let length = self.line.len() - usize::from(byte == b'\r');
+        if length > self.max_line_bytes {
+            return Err(LineTooLong);
+        }
+        Ok(None)
+    }
+
+    /// The last line, once the pool has closed the connection: a pool can
+    /// hang up without ending it.
+    fn finish(&mut self) -> Option<String> {
+        let line = self.take_line();
+        (!line.is_empty()).then_some(line)
+    }
+
+    fn take_line(&mut self) -> String {
+        if self.line.last() == Some(&b'\r') {
+            self.line.pop();
+        }
+        let line = String::from_utf8_lossy(&self.line).into_owned();
+        self.line.clear();
+        line
+    }
 }
 
 pub struct Client<'a> {
@@ -229,22 +300,46 @@ impl Client<'static> {
 
         // Inbound message receive task
         let cloned = client.clone();
+        let inbound_pool_name = pool.name.clone();
         task::spawn(async move {
-            let mut messages = BufReader::new(&*reader).lines();
-            while let Some(message) = messages.next().await {
-                match message {
-                    Ok(msg) => {
-                        if let Err(e) = sender_incoming.send(msg).await {
-                            debug!(
-                                "Could not send received message into processing channel: {}",
-                                e
-                            );
-                            break;
+            let mut reader = BufReader::new(&*reader);
+            let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+            let mut lines = LineBuffer::new(MAX_LINE_LENGTH_BYTES);
+            'read: loop {
+                let read = match reader.read(&mut chunk).await {
+                    // The pool closed the connection. Hand on what it sent
+                    // last, even if it never ended the line.
+                    Ok(0) => {
+                        if let Some(message) = lines.finish() {
+                            let _ = sender_incoming.send(message).await;
                         }
+                        break;
                     }
+                    Ok(read) => read,
                     Err(e) => {
                         warn!("could not read incoming message: {}", e);
                         break;
+                    }
+                };
+                for byte in &chunk[..read] {
+                    match lines.push(*byte) {
+                        Ok(None) => {}
+                        Ok(Some(message)) => {
+                            if let Err(e) = sender_incoming.send(message).await {
+                                debug!(
+                                    "Could not send received message into processing channel: {}",
+                                    e
+                                );
+                                break 'read;
+                            }
+                        }
+                        Err(LineTooLong) => {
+                            warn!(
+                                "'{}' sent a line of more than {} bytes: giving up on the connection",
+                                inbound_pool_name, MAX_LINE_LENGTH_BYTES
+                            );
+                            break 'read;
+                        }
                     }
                 }
             }
@@ -841,6 +936,117 @@ mod tests {
             }
         }
         requests
+    }
+
+    /// Feeds the reads to a line buffer that takes lines of up to `max` bytes,
+    /// the way the client reads a connection that ends after the last read.
+    /// Hands back the lines that came out, and whether one was too long.
+    fn lines_of(max: usize, reads: &[&[u8]]) -> (Vec<String>, bool) {
+        let mut buffer = LineBuffer::new(max);
+        let mut lines = vec![];
+        for read in reads {
+            for byte in *read {
+                match buffer.push(*byte) {
+                    Ok(Some(line)) => lines.push(line),
+                    Ok(None) => {}
+                    Err(LineTooLong) => return (lines, true),
+                }
+            }
+        }
+        lines.extend(buffer.finish());
+        (lines, false)
+    }
+
+    /// The limit is on what a line says, not on how it ends: a line as long
+    /// as we take is taken whether it ends in `\n` or `\r\n`, and one byte
+    /// more is too long either way.
+    #[test]
+    fn a_line_at_the_limit_is_taken_and_one_byte_more_is_not() {
+        let max = 8;
+        assert_eq!(
+            lines_of(max, &[b"12345678\n"]),
+            (vec!["12345678".to_string()], false)
+        );
+        assert_eq!(
+            lines_of(max, &[b"12345678\r\n"]),
+            (vec!["12345678".to_string()], false)
+        );
+        assert_eq!(lines_of(max, &[b"123456789\n"]), (vec![], true));
+        assert_eq!(lines_of(max, &[b"123456789\r\n"]), (vec![], true));
+        // A `\r` inside a line is part of what it says.
+        assert_eq!(lines_of(max, &[b"1234567\r8\n"]), (vec![], true));
+        // A line that never ends is refused as soon as it is too long, not
+        // when it ends.
+        assert_eq!(lines_of(max, &[b"123456789"]), (vec![], true));
+        assert_eq!(
+            lines_of(max, &[b"ok\n", b"123456789"]),
+            (vec!["ok".to_string()], true)
+        );
+
+        // And the limit the client runs with.
+        let at_the_limit = "x".repeat(MAX_LINE_LENGTH_BYTES);
+        let (lines, too_long) =
+            lines_of(MAX_LINE_LENGTH_BYTES, &[at_the_limit.as_bytes(), b"\r\n"]);
+        assert!(!too_long);
+        assert_eq!(lines, vec![at_the_limit.clone()]);
+        let (_, too_long) = lines_of(MAX_LINE_LENGTH_BYTES, &[at_the_limit.as_bytes(), b"x\n"]);
+        assert!(too_long);
+    }
+
+    #[test]
+    fn lines_are_put_back_together_from_the_reads() {
+        // Several lines in one read, with either end, and an empty one.
+        assert_eq!(
+            lines_of(64, &[b"one\ntwo\r\n\nthree\n"]),
+            (
+                vec![
+                    "one".to_string(),
+                    "two".to_string(),
+                    String::new(),
+                    "three".to_string()
+                ],
+                false
+            )
+        );
+        // One line over several reads, with the `\r\n` split between two.
+        assert_eq!(
+            lines_of(64, &[b"on", b"e\r", b"\ntwo\n"]),
+            (vec!["one".to_string(), "two".to_string()], false)
+        );
+        // A character of several bytes, split between two reads.
+        let snowman = "\u{2603}".as_bytes();
+        assert_eq!(
+            lines_of(64, &[&[b'a', snowman[0]], &[snowman[1], snowman[2], b'\n']]),
+            (vec!["a\u{2603}".to_string()], false)
+        );
+    }
+
+    /// A pool can hang up in the middle of a line. What it sent is handed on
+    /// all the same, without a `\r` it may have ended with.
+    #[test]
+    fn the_last_line_is_handed_on_when_the_pool_hangs_up() {
+        assert_eq!(
+            lines_of(64, &[b"one\ntw", b"o"]),
+            (vec!["one".to_string(), "two".to_string()], false)
+        );
+        assert_eq!(
+            lines_of(64, &[b"one\ntwo\r"]),
+            (vec!["one".to_string(), "two".to_string()], false)
+        );
+        // Nothing after the last end of a line is no line at all.
+        assert_eq!(lines_of(64, &[b"one\n"]), (vec!["one".to_string()], false));
+        assert_eq!(lines_of(64, &[b""]), (vec![], false));
+    }
+
+    /// Bytes that are not UTF-8 used to end the connection. They are handed
+    /// on as replacement characters now, and the stratum parser decides what
+    /// to make of the line.
+    #[test]
+    fn a_line_that_is_not_utf8_is_handed_on_with_replacement_characters() {
+        assert_eq!(
+            lines_of(64, &[b"a\xffb\n"]),
+            (vec!["a\u{fffd}b".to_string()], false)
+        );
     }
 
     #[test]

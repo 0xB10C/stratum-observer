@@ -578,9 +578,60 @@ async fn the_client_returns_on_an_endpoint_it_can_not_resolve() {
         .expect("the client should return so that the caller can try again");
 }
 
+/// Nothing capped how long a line from a pool could be, so a pool could make
+/// the client hold on to as much memory as it liked just by not sending a
+/// newline.
+#[async_std::test]
+async fn an_overlong_line_ends_the_connection() {
+    log_capture::start();
+    let name = "Long Line";
+    let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
+    // No max lifetime: nothing but the line itself can end this run.
+    let (run, jobs) = start_client(pool(name, &server.address, None));
+    assert_eq!(next_job(&jobs).await.job.job_id, fake_pool::JOB_ID);
+
+    // One byte more than the client takes, a mebibyte.
+    server.send(&"x".repeat(1024 * 1024 + 1)).await;
+
+    run_returns(run).await;
+    assert!(
+        log_capture::logged(&format!("'{}' sent a line of more than", name)),
+        "the client should report the line it refused to read"
+    );
+}
+
+/// A pool that pays many miners right from the coinbase sends coinbase parts
+/// of tens of kilobytes. A job that long has to be handed on like any other:
+/// a line the client refuses costs it the connection, and as the next
+/// connection would get the same job, the pool would be lost for good.
+#[async_std::test]
+async fn a_job_of_hundreds_of_kilobytes_is_handed_on() {
+    let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
+    // No max lifetime: nothing but the long line can end this run.
+    let (run, jobs) = start_client(pool("Huge Job", &server.address, None));
+    assert_eq!(next_job(&jobs).await.job.merkle_branch.len(), 2);
+
+    // The fake pool's coinbase parts are fixed, so it is the merkle branch
+    // that makes this job long: four thousand nodes are about 270 kilobytes.
+    const NODES: usize = 4_000;
+    let branch: Vec<String> = (0..NODES).map(|node| format!("{:064x}", node)).collect();
+    let line = fake_pool::notify_with(&branch, "21048000", "17031abe", "66bca309");
+    assert!(
+        (200_000..1_000_000).contains(&line.len()),
+        "the job should be hundreds of kilobytes long, is {} bytes",
+        line.len()
+    );
+    server.send(&line).await;
+
+    let job = next_job(&jobs).await;
+    assert_eq!(job.job.merkle_branch.len(), NODES);
+    run.cancel().await;
+}
+
 /// A job with a long merkle branch is a few kilobytes of JSON, and a pool is
-/// free to send one. A long but real job has to be handed on like any other -
-/// a client that refused those would lose the jobs of whole pools.
+/// free to send one. Only a line far longer than any job is a pool filling our
+/// memory, so a long but real job has to be handed on like any other - a
+/// client that refused those would lose the jobs of whole pools.
 #[async_std::test]
 async fn a_long_but_real_job_is_handed_on() {
     let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
@@ -588,14 +639,14 @@ async fn a_long_but_real_job_is_handed_on() {
     let (run, jobs) = start_client(pool("Long Job", &server.address, None));
     assert_eq!(next_job(&jobs).await.job.merkle_branch.len(), 2);
 
-    // A hundred nodes of 32 bytes make about seven kilobytes of JSON, many
-    // times the job of the handshake.
+    // A hundred nodes of 32 bytes make about seven kilobytes of JSON: many
+    // times the job of the handshake, and far less than the line we refuse.
     const NODES: usize = 100;
     let branch: Vec<String> = (0..NODES).map(|node| format!("{:064x}", node)).collect();
     let line = fake_pool::notify_with(&branch, "21048000", "17031abe", "66bca309");
     assert!(
         (4_000..60_000).contains(&line.len()),
-        "the job should be a few kilobytes long, is {} bytes",
+        "the job should be long for a job and short enough to be read, is {} bytes",
         line.len()
     );
     server.send(&line).await;
