@@ -205,6 +205,55 @@ async fn test_jobs_are_written_to_the_database() {
     );
 }
 
+/// The log lines the tasks in this test binary wrote, so a test can check what
+/// an operator would see. All tests write into the same list, and the writers
+/// of several tests may well write the same line, so every line comes with the
+/// task that wrote it and a test only looks at the lines of its own writer.
+static LOG_LINES: std::sync::Mutex<Vec<(Option<task::TaskId>, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+struct CollectingLogger;
+
+impl log::Log for CollectingLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Error
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            // The writer logs from its own task, so the task that is running
+            // right now is the one the line is about.
+            let writer = task::try_current().map(|task| task.id());
+            LOG_LINES
+                .lock()
+                .expect("the log lines should not be poisoned")
+                .push((writer, record.args().to_string()));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// Starts collecting the log lines, unless that already happened.
+fn collect_log_lines() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        log::set_boxed_logger(Box::new(CollectingLogger)).expect("nothing else should log here");
+        log::set_max_level(log::LevelFilter::Error);
+    });
+}
+
+/// The collected log lines of the given writer that hold the given text.
+fn log_lines_with(writer: task::TaskId, text: &str) -> Vec<String> {
+    LOG_LINES
+        .lock()
+        .expect("the log lines should not be poisoned")
+        .iter()
+        .filter(|(task, line)| *task == Some(writer) && line.contains(text))
+        .map(|(_, line)| line.clone())
+        .collect()
+}
+
 /// The advisory lock the tests take while they change the table they share.
 /// Any number does, as long as every test here picks the same one; these
 /// bytes spell out "TESTDDL".
@@ -268,6 +317,7 @@ async fn test_a_refused_job_does_not_drop_the_queued_jobs() {
         Some(url) => url,
         None => return,
     };
+    collect_log_lines();
     let mut conn = connect(&db_url);
     let pool = unique_name("pool");
     let refused_pool = format!("{}-refused", pool);
@@ -280,7 +330,9 @@ async fn test_a_refused_job_does_not_drop_the_queued_jobs() {
     sender.send(real_block_job(&refused_pool)).await.unwrap();
     sender.send(real_block_job(&pool)).await.unwrap();
     let url = db_url.clone();
-    task::spawn(async move { db_writer_task(receiver, &url, RETRY_DELAY).await });
+    let writer = task::spawn(async move { db_writer_task(receiver, &url, RETRY_DELAY).await })
+        .task()
+        .id();
 
     let rows = wait_for_rows(&mut conn, &pool, 2).await;
     assert_eq!(
@@ -291,6 +343,21 @@ async fn test_a_refused_job_does_not_drop_the_queued_jobs() {
     assert!(
         rows_of_pool(&mut conn, &refused_pool).is_empty(),
         "the refused job should not be in the database"
+    );
+
+    // The log says which job was dropped and how many jobs have been dropped
+    // since the writer started, so the loss is more than one line in a flood.
+    let dropped = log_lines_with(writer, &refused_pool);
+    assert_eq!(
+        dropped.len(),
+        1,
+        "the dropped job should be in the log once: {:?}",
+        dropped
+    );
+    assert!(
+        dropped[0].contains("(jobs dropped so far: 1)"),
+        "the log should count the dropped jobs: {}",
+        dropped[0]
     );
 
     constraint.remove(&mut conn);
@@ -867,4 +934,117 @@ async fn test_closed_job_channel_stops_the_writer() {
         1,
         "the job that was still queued should have been written before the writer stopped"
     );
+}
+
+/// Waits until a log line of the given writer holds the given text.
+async fn wait_for_log_line(writer: task::TaskId, text: &str) {
+    let start = std::time::Instant::now();
+    while log_lines_with(writer, text).is_empty() {
+        assert!(
+            start.elapsed() < WAIT,
+            "no log line of the writer said '{}' within {:?}",
+            text,
+            WAIT
+        );
+        task::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Waits until the writer has taken every job out of the channel.
+async fn wait_for_empty_channel<T>(sender: &async_channel::Sender<T>) {
+    let start = std::time::Instant::now();
+    while !sender.is_empty() {
+        assert!(
+            start.elapsed() < WAIT,
+            "the {} jobs in the channel should have been thrown away within {:?}",
+            sender.len(),
+            WAIT
+        );
+        task::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The jobs that are thrown away are counted, and the count is the whole loss
+/// since the writer started: the job that was on its way into the database
+/// when it broke is thrown away with the ones waiting behind it, and a second
+/// round of jobs adds to the first. A count that started over with every round
+/// would tell an operator far less was lost than really was.
+#[async_std::test]
+async fn test_the_jobs_thrown_away_add_up_over_several_rounds() {
+    let db_url = match test_database_url() {
+        Some(url) => url,
+        None => return,
+    };
+    collect_log_lines();
+    let mut conn = connect(&db_url);
+    let pool = unique_name("pool");
+    // Every write of this pool cuts the connection, so the connection and the
+    // migrations always work and no job of it ever reaches the database.
+    let cutter = ConnectionCutter::install(&mut conn, &pool, i64::MAX);
+    let retry_delay = Duration::from_millis(100);
+
+    // Both jobs are queued before the writer starts: the first is the one in
+    // flight when the connection breaks, the second waits in the channel.
+    let (sender, receiver) = async_channel::unbounded();
+    for _ in 0..2 {
+        sender.send(real_block_job(&pool)).await.unwrap();
+    }
+    let url = db_url.clone();
+    let writer = task::spawn(async move { db_writer_task(receiver, &url, retry_delay).await })
+        .task()
+        .id();
+
+    wait_for_empty_channel(&sender).await;
+    wait_for_log_line(writer, "(jobs thrown away so far: 2)").await;
+
+    // Three more jobs go the same way, and the count carries on from two
+    // instead of starting over.
+    for _ in 0..3 {
+        sender.send(real_block_job(&pool)).await.unwrap();
+    }
+    wait_for_empty_channel(&sender).await;
+    wait_for_log_line(writer, "(jobs thrown away so far: 5)").await;
+
+    cutter.remove(&mut conn);
+}
+
+/// A database that has been gone for a while has had the jobs that were
+/// waiting for it thrown away already, so there is nothing left to throw away
+/// on the attempts after that. The writer says nothing about jobs then: an
+/// operator who read that it threw jobs away would go looking for a loss that
+/// never happened.
+#[async_std::test]
+async fn test_no_jobs_are_claimed_thrown_away_when_none_were_waiting() {
+    // Port 1 is not open, so the writer cannot reach a database at all. No
+    // test database is needed for this.
+    let db_url = "postgres://127.0.0.1:1/nothing".to_string();
+    collect_log_lines();
+    let retry_delay = Duration::from_millis(100);
+
+    let (sender, receiver) = async_channel::unbounded();
+    sender
+        .send(real_block_job(&unique_name("pool")))
+        .await
+        .unwrap();
+    let url = db_url.clone();
+    let writer = task::spawn(async move { db_writer_task(receiver, &url, retry_delay).await })
+        .task()
+        .id();
+
+    // The one job that was waiting is thrown away, so the writer has reached
+    // the attempt after which it looks at the backlog on every attempt.
+    wait_for_empty_channel(&sender).await;
+    wait_for_log_line(writer, "threw away the 1 jobs").await;
+    // From here on nothing is waiting for it, on this and on many more
+    // attempts.
+    task::sleep(retry_delay * (DISCARD_BACKLOG_AFTER_ATTEMPTS + 5)).await;
+
+    let claimed = log_lines_with(writer, "threw away");
+    assert_eq!(
+        claimed.len(),
+        1,
+        "the writer should say it threw jobs away only when some were waiting: {:?}",
+        claimed
+    );
+    drop(sender);
 }
