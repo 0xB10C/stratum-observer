@@ -66,6 +66,15 @@ impl TestClient {
         }
     }
 
+    /// The next message the server sent, parsed as JSON.
+    async fn next_message(&self) -> Value {
+        let msg = timeout(WAIT, self.messages.recv())
+            .await
+            .expect("the client should receive a message")
+            .expect("the client should still be connected");
+        serde_json::from_str(&msg).expect("every message should be JSON")
+    }
+
     /// All messages the server sent until it went quiet.
     async fn messages_until_quiet(&self) -> Vec<Value> {
         let mut messages = Vec::new();
@@ -73,6 +82,15 @@ impl TestClient {
             messages.push(serde_json::from_str(&msg).expect("every message should be JSON"));
         }
         messages
+    }
+
+    async fn assert_quiet(&self) {
+        let messages = self.messages_until_quiet().await;
+        assert!(
+            messages.is_empty(),
+            "the client should not have received more messages, got {:?}",
+            messages
+        );
     }
 
     fn hang_up(self) {
@@ -115,6 +133,78 @@ async fn wait_until_known(addr: SocketAddr, pool_name: &str) -> Vec<Value> {
         "the server never sent a job by '{}' to a new client",
         pool_name
     );
+}
+
+/// Connects a client and waits until it is known to the server, so that jobs
+/// sent afterwards reach it. The server has to know at least one job already.
+async fn connect_subscribed(addr: SocketAddr) -> TestClient {
+    let client = TestClient::connect(addr).await;
+    // Every new client first gets the most recent job per pool. Once those
+    // arrived, the server has the client in its list of subscribers.
+    let snapshot = client.messages_until_quiet().await;
+    assert!(
+        !snapshot.is_empty(),
+        "a new client should get the jobs the server knows"
+    );
+    client
+}
+
+#[async_std::test]
+async fn test_job_reaches_a_connected_client() {
+    let (addr, sender) = start_server();
+    let pool = unique_name("pool");
+    let warmup = unique_name("warmup");
+
+    // Make sure the client is subscribed before the job under test is sent.
+    sender.send(real_block_job(&warmup)).await.unwrap();
+    wait_until_known(addr, &warmup).await;
+    let client = connect_subscribed(addr).await;
+
+    let job = real_block_job(&pool);
+    sender.send(job.clone()).await.unwrap();
+
+    let message = client.next_message().await;
+    // The message is exactly the JSON form of a JobUpdateJson. The web page in
+    // www/index.html reads most of these fields, but not header_version,
+    // header_time and header_bits.
+    assert_eq!(
+        message,
+        serde_json::to_value(JobUpdateJson::from(job)).unwrap()
+    );
+    for field in [
+        "pool_name",
+        "prev_hash",
+        "coinbase_tag",
+        "height",
+        "coinbase_sum",
+        "job_timestamp",
+        "header_version",
+        "header_time",
+        "header_bits",
+        "merkle_branches",
+        "clean_jobs",
+    ] {
+        assert!(
+            message.get(field).is_some(),
+            "the message is missing the field {}",
+            field
+        );
+    }
+    assert_eq!(message["pool_name"], Value::from(pool.as_str()));
+    assert_eq!(message["prev_hash"], PREV_HASH_DISPLAYED);
+    assert_eq!(message["coinbase_tag"], COINBASE_TAG);
+    assert_eq!(message["height"], BLOCK_HEIGHT);
+    assert_eq!(message["coinbase_sum"], COINBASE_VALUE);
+    assert_eq!(message["header_version"], HEADER_VERSION);
+    assert_eq!(message["header_bits"], HEADER_BITS);
+    assert_eq!(message["header_time"], HEADER_TIME);
+    assert_eq!(message["clean_jobs"], true);
+    assert_eq!(
+        message["merkle_branches"],
+        serde_json::json!([MERKLE_BRANCH[0], MERKLE_BRANCH[1]])
+    );
+    // The job was sent once, so it should not arrive a second time.
+    client.assert_quiet().await;
 }
 
 #[async_std::test]
