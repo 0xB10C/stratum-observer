@@ -16,7 +16,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:16
+        image: postgres:17
         env:
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: stratum_observer_test
@@ -40,3 +40,26 @@ jobs:
       run: cargo test --verbose
       env:
         TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/stratum_observer_test
+
+  audit:
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+    - uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-audit
+    - name: Check the dependencies for known problems
+      run: cargo audit
+
+  clippy:
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install libpq
+      run: sudo apt-get install -y libpq-dev
+    - name: Look for common mistakes
+      run: cargo clippy --all-targets
