@@ -648,6 +648,29 @@ mod tests {
         assert!(h.receiver_shutdown.is_empty());
     }
 
+    #[test]
+    fn authorizing_only_works_once_the_client_is_configured() {
+        let mut h = harness();
+        let error = h
+            .client
+            .authorize(5, "user".to_string(), "password".to_string())
+            .expect_err("we can not authorize before being configured");
+        assert!(matches!(error, Error::IncorrectClientStatus(_)));
+        assert_eq!(h.client.id_is_authorize(&5), None);
+
+        h.client.status = ClientStatus::Configured;
+        h.client
+            .authorize(7, "user".to_string(), "password".to_string())
+            .expect("we can authorize once configured");
+        assert_eq!(h.client.id_is_authorize(&7), Some("user".to_string()));
+        assert!(!h.client.is_authorized(&"user".to_string()));
+
+        h.client
+            .handle_message(message(r#"{"id":7,"error":null,"result":true}"#))
+            .expect("an authorize response should be handled");
+        assert!(h.client.is_authorized(&"user".to_string()));
+    }
+
     #[async_std::test]
     async fn every_message_gets_its_own_id() {
         let mut h = harness();
