@@ -2,16 +2,21 @@
 //!
 //! It listens on a loopback port, answers the handshake the way a real pool
 //! does and then pushes a difficulty and a job. Everything the client sent is
-//! handed to the test, so it can check what the client said and in which order.
+//! handed to the test, so it can check what the client said and in which
+//! order, and [FakePool::send] lets a test push any line it likes to the
+//! client - including lines no real pool would send. Connections are served
+//! one after another, so a test can let a client give up and check that the
+//! next one is served as well.
 
 #![allow(dead_code)]
 
 use async_channel::{unbounded, Receiver, Sender};
 use async_std::io::BufReader;
-use async_std::net::{Shutdown, TcpListener};
+use async_std::net::{Shutdown, TcpListener, TcpStream};
 use async_std::prelude::*;
-use async_std::sync::Arc;
+use async_std::sync::{Arc, Mutex};
 use async_std::task;
+use std::time::Duration;
 use sv1_api::json_rpc;
 
 /// The extranonce1 the fake pool hands out when a client subscribes.
@@ -64,7 +69,7 @@ pub enum Configure {
 }
 
 /// How the fake pool behaves once a client has connected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Behaviour {
     /// Speak stratum: answer the handshake, then send a difficulty and a job.
     Stratum(Configure),
@@ -73,22 +78,34 @@ pub enum Behaviour {
     CloseAfterHandshake,
     /// Close the connection again right after accepting it.
     CloseImmediately,
+    /// Answer the configure, but never the subscribe: a pool that leaves a
+    /// client waiting for the extranonce it needs to read jobs.
+    NeverAnswerSubscribe,
+    /// Answer the subscribe with the given result value instead of the one a
+    /// real pool sends, so a test can hand a client an answer it can not use.
+    /// The rest of the handshake is answered as [Behaviour::Stratum] does.
+    SubscribeResult(String),
+    /// Answer the authorize with the given response fields - `"result":false`
+    /// or an error object - instead of accepting it. A pool that will not have
+    /// us never sends us a job.
+    RefuseAuthorize(String),
 }
 
 pub struct FakePool {
     /// The address the pool listens on.
     pub address: String,
-    /// Every line the pool read from the client, in the order they arrived.
+    /// Every line the pool read from a client, in the order they arrived.
     pub requests: Receiver<String>,
-    /// Gets a message once the client closed its end of the connection.
+    /// Gets a message every time a client closed its end of a connection.
     pub client_gone: Receiver<()>,
-    /// Lines for the pool to send to the client. Each one needs its own
-    /// newline at the end.
+    /// Lines for the pool to send to the client it is serving. Each one needs
+    /// its own newline at the end - [FakePool::send] adds it.
     pub to_client: Sender<String>,
 }
 
 impl FakePool {
-    /// Starts a pool on a loopback port that serves a single connection.
+    /// Starts a pool on a loopback port. It serves one connection at a time
+    /// and takes the next one once the client has hung up.
     pub async fn start(behaviour: Behaviour) -> FakePool {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -102,64 +119,81 @@ impl FakePool {
         let (to_client, outgoing) = unbounded::<String>();
         let answer_sender = to_client.clone();
 
+        // The connection the pool is serving right now. Everything the pool
+        // sends goes through one task, so the client sees the lines in the
+        // order they were queued, whichever connection it is on.
+        let serving: Arc<Mutex<Option<Arc<TcpStream>>>> = Arc::new(Mutex::new(None));
+        let close_after_handshake = behaviour == Behaviour::CloseAfterHandshake;
+
+        let writing = serving.clone();
         task::spawn(async move {
-            let (stream, _) = listener
-                .accept()
-                .await
-                .expect("the fake pool should be able to accept a connection");
-            let stream = Arc::new(stream);
-
-            let close_after_handshake = behaviour == Behaviour::CloseAfterHandshake;
-            let configure = match behaviour {
-                Behaviour::CloseImmediately => {
-                    let _ = stream.shutdown(Shutdown::Both);
-                    return;
-                }
-                Behaviour::Stratum(configure) => configure,
-                Behaviour::CloseAfterHandshake => Configure::Answer,
-            };
-
-            // Everything the pool sends goes through one task, so the client
-            // sees the lines in the order they were queued.
-            let writer = stream.clone();
-            task::spawn(async move {
-                while let Ok(line) = outgoing.recv().await {
-                    if (&*writer).write_all(line.as_bytes()).await.is_err() {
-                        break;
+            while let Ok(line) = outgoing.recv().await {
+                // Wait for a connection to write to: lines can be queued
+                // before a client is there to read them.
+                let stream = loop {
+                    if let Some(stream) = writing.lock().await.clone() {
+                        break stream;
                     }
-                }
-                // Nothing left to send. A pool that hangs up does so now, once
-                // the client has everything that was queued for it.
-                if close_after_handshake {
-                    let _ = writer.shutdown(Shutdown::Both);
-                }
-            });
-
-            let mut lines = BufReader::new(&*stream).lines();
-            while let Some(line) = lines.next().await {
-                let line = match line {
-                    Ok(line) => line,
-                    Err(_) => break,
+                    task::sleep(Duration::from_millis(10)).await;
                 };
-                if request_sender.send(line.clone()).await.is_err() {
+                if (&*stream).write_all(line.as_bytes()).await.is_err() {
                     break;
                 }
-                let request: json_rpc::StandardRequest = match serde_json::from_str(&line) {
-                    Ok(request) => request,
-                    Err(_) => continue,
+            }
+            // Nothing left to send and nothing more coming, so the pool hangs
+            // up - once the client has everything that was queued for it.
+            if let Some(stream) = writing.lock().await.clone() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        });
+
+        task::spawn(async move {
+            loop {
+                let (stream, _) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(_) => break,
                 };
-                for answer in answers(&request, configure) {
-                    if answer_sender.send(answer).await.is_err() {
+                let stream = Arc::new(stream);
+                *serving.lock().await = Some(stream.clone());
+
+                if behaviour == Behaviour::CloseImmediately {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    *serving.lock().await = None;
+                    if gone_sender.send(()).await.is_err() {
                         break;
                     }
+                    continue;
                 }
-                if close_after_handshake && request.method == "mining.authorize" {
-                    // Closing the channel lets the writer send what is still
-                    // queued for the client and hang up afterwards.
-                    answer_sender.close();
+
+                let mut lines = BufReader::new(&*stream).lines();
+                while let Some(line) = lines.next().await {
+                    let line = match line {
+                        Ok(line) => line,
+                        Err(_) => break,
+                    };
+                    if request_sender.send(line.clone()).await.is_err() {
+                        break;
+                    }
+                    let request: json_rpc::StandardRequest = match serde_json::from_str(&line) {
+                        Ok(request) => request,
+                        Err(_) => continue,
+                    };
+                    for answer in answers(&request, &behaviour) {
+                        if answer_sender.send(answer).await.is_err() {
+                            break;
+                        }
+                    }
+                    if close_after_handshake && request.method == "mining.authorize" {
+                        // Closing the channel lets the writer send what is
+                        // still queued for the client and hang up afterwards.
+                        answer_sender.close();
+                    }
+                }
+                *serving.lock().await = None;
+                if gone_sender.send(()).await.is_err() {
+                    break;
                 }
             }
-            let _ = gone_sender.send(()).await;
         });
 
         FakePool {
@@ -169,12 +203,40 @@ impl FakePool {
             to_client,
         }
     }
+
+    /// Sends a line to the client the pool is serving. The newline at the end
+    /// is added here.
+    pub async fn send(&self, line: &str) {
+        self.to_client
+            .send(format!("{}\n", line))
+            .await
+            .expect("the fake pool should be able to send to the client");
+    }
+
+    /// Sends a line without the newline that ends it, the way a pool that
+    /// hangs up in the middle of a line leaves it.
+    pub async fn send_without_newline(&self, line: &str) {
+        self.to_client
+            .send(line.to_string())
+            .await
+            .expect("the fake pool should be able to send to the client");
+    }
+
+    /// Hangs up on the client once everything queued for it has been sent.
+    /// Nothing can be sent afterwards.
+    pub fn hang_up(&self) {
+        self.to_client.close();
+    }
 }
 
 /// What the pool answers a request with. A request it does not know gets no
 /// answer at all.
-fn answers(request: &json_rpc::StandardRequest, configure: Configure) -> Vec<String> {
+fn answers(request: &json_rpc::StandardRequest, behaviour: &Behaviour) -> Vec<String> {
     let id = request.id;
+    let configure = match behaviour {
+        Behaviour::Stratum(configure) => *configure,
+        _ => Configure::Answer,
+    };
     match request.method.as_str() {
         "mining.configure" => match configure {
             Configure::Answer => vec![line_of(&format!(
@@ -183,22 +245,46 @@ fn answers(request: &json_rpc::StandardRequest, configure: Configure) -> Vec<Str
             ))],
             Configure::Ignore => vec![],
         },
-        "mining.subscribe" => vec![line_of(&format!(
-            r#"{{"id":{},"error":null,"result":[[["mining.notify","{}"]],"{}",{}]}}"#,
-            id, SUBSCRIPTION_ID, EXTRANONCE1, EXTRANONCE2_SIZE
-        ))],
+        "mining.subscribe" => match behaviour {
+            Behaviour::NeverAnswerSubscribe => vec![],
+            Behaviour::SubscribeResult(result) => vec![line_of(&format!(
+                r#"{{"id":{},"error":null,"result":{}}}"#,
+                id, result
+            ))],
+            _ => vec![line_of(&subscribe_response(
+                id,
+                EXTRANONCE1,
+                &EXTRANONCE2_SIZE.to_string(),
+            ))],
+        },
         // Once the client is authorized, it gets a difficulty and a job.
-        "mining.authorize" => vec![
-            line_of(&format!(r#"{{"id":{},"error":null,"result":true}}"#, id)),
-            line_of(&set_difficulty(DIFFICULTY)),
-            line_of(&notify()),
-        ],
+        "mining.authorize" => match behaviour {
+            Behaviour::RefuseAuthorize(response) => {
+                vec![line_of(&format!(r#"{{"id":{},{}}}"#, id, response))]
+            }
+            _ => vec![
+                line_of(&format!(r#"{{"id":{},"error":null,"result":true}}"#, id)),
+                line_of(&set_difficulty(DIFFICULTY)),
+                line_of(&notify()),
+            ],
+        },
         _ => vec![],
     }
 }
 
 fn line_of(message: &str) -> String {
     format!("{}\n", message)
+}
+
+/// The answer to a `mining.subscribe`: the subscriptions, the extranonce1 the
+/// pool hands out and the size it expects the extranonce2 to have. The size
+/// goes in as it is written, so a test can put a number in it that no pool
+/// would ask for.
+pub fn subscribe_response(id: u64, extranonce1: &str, extranonce2_size: &str) -> String {
+    format!(
+        r#"{{"id":{},"error":null,"result":[[["mining.notify","{}"]],"{}",{}]}}"#,
+        id, SUBSCRIPTION_ID, extranonce1, extranonce2_size
+    )
 }
 
 /// A `mining.set_difficulty` as a pool sends it.
@@ -210,8 +296,9 @@ pub fn set_difficulty(value: f64) -> String {
 }
 
 /// A `mining.set_extranonce`, which a pool sends when it hands out a new
-/// extranonce1 in the middle of a session.
-pub fn set_extranonce(extranonce1: &str, extranonce2_size: usize) -> String {
+/// extranonce1 in the middle of a session. The size goes in as it is written,
+/// so a test can put a number in it that no pool would ask for.
+pub fn set_extranonce(extranonce1: &str, extranonce2_size: &str) -> String {
     format!(
         r#"{{"id":null,"method":"mining.set_extranonce","params":["{}",{}]}}"#,
         extranonce1, extranonce2_size
@@ -220,17 +307,31 @@ pub fn set_extranonce(extranonce1: &str, extranonce2_size: usize) -> String {
 
 /// The `mining.notify` the fake pool sends.
 pub fn notify() -> String {
+    notify_with(
+        &MERKLE_BRANCH.map(String::from),
+        &format!("{:08x}", HEADER_VERSION),
+        &format!("{:08x}", HEADER_BITS),
+        &format!("{:08x}", HEADER_TIME),
+    )
+}
+
+/// A `mining.notify` whose merkle branch and header fields are whatever a test
+/// wants them to be: a pool is free to send anything here.
+pub fn notify_with(merkle_branch: &[String], version: &str, bits: &str, time: &str) -> String {
+    let branch: Vec<String> = merkle_branch
+        .iter()
+        .map(|node| format!(r#""{}""#, node))
+        .collect();
     format!(
-        r#"{{"id":null,"method":"mining.notify","params":["{}","{}","{}","{}",["{}","{}"],"{:08x}","{:08x}","{:08x}",true]}}"#,
+        r#"{{"id":null,"method":"mining.notify","params":["{}","{}","{}","{}",[{}],"{}","{}","{}",true]}}"#,
         JOB_ID,
         PREV_HASH,
         COINBASE_1,
         COINBASE_2,
-        MERKLE_BRANCH[0],
-        MERKLE_BRANCH[1],
-        HEADER_VERSION,
-        HEADER_BITS,
-        HEADER_TIME,
+        branch.join(","),
+        version,
+        bits,
+        time,
     )
 }
 

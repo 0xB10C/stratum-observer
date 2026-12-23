@@ -205,39 +205,63 @@ async fn test_jobs_are_written_to_the_database() {
     );
 }
 
-/// Makes the database refuse the rows of one pool, so a test can see what the
-/// writer task does with a job it cannot insert. The rows of the other tests
-/// are not touched.
-struct RefusingTrigger {
+/// The advisory lock the tests take while they change the table they share.
+/// Any number does, as long as every test here picks the same one; these
+/// bytes spell out "TESTDDL".
+const TABLE_CHANGE_LOCK_KEY: i64 = 0x0054_4553_5444_444c;
+
+/// Runs a statement that changes the table the tests share, or who may write
+/// it, with the tests taking turns. PostgreSQL refuses two changes of the same
+/// table at the same time with "tuple concurrently updated", and the tests run
+/// next to each other, so without taking turns they fail over each other's
+/// changes every now and then.
+fn change_table(conn: &mut PgConnection, statement: &str) -> QueryResult<usize> {
+    diesel::sql_query("SELECT pg_advisory_lock($1)")
+        .bind::<diesel::sql_types::BigInt, _>(TABLE_CHANGE_LOCK_KEY)
+        .execute(conn)
+        .expect("taking the lock for a change of the table should work");
+    let changed = diesel::sql_query(statement).execute(conn);
+    diesel::sql_query("SELECT pg_advisory_unlock($1)")
+        .bind::<diesel::sql_types::BigInt, _>(TABLE_CHANGE_LOCK_KEY)
+        .execute(conn)
+        .expect("giving the lock for a change of the table back should work");
+    changed
+}
+
+/// A check constraint the jobs of one pool do not pass, so the database
+/// refuses exactly those rows the way it refuses a row that is already there
+/// or one that holds a value a column does not allow. The rows of the tests
+/// running next to it pass the check and are taken as before.
+struct RefusingConstraint {
     name: String,
 }
 
-impl RefusingTrigger {
-    fn install(conn: &mut PgConnection, pool_name: &str) -> RefusingTrigger {
+impl RefusingConstraint {
+    fn install(conn: &mut PgConnection, pool_name: &str) -> RefusingConstraint {
         let name = unique_name("refuse").replace('-', "_");
-        diesel::sql_query(format!(
-            "CREATE FUNCTION {name}() RETURNS trigger AS $$ BEGIN \
-             IF NEW.pool = '{pool_name}' THEN RAISE EXCEPTION 'test: this row is refused'; \
-             END IF; RETURN NEW; END; $$ LANGUAGE plpgsql"
-        ))
-        .execute(conn)
-        .expect("creating the trigger function should work");
-        diesel::sql_query(format!(
-            "CREATE TRIGGER {name} BEFORE INSERT ON job_updates \
-             FOR EACH ROW EXECUTE FUNCTION {name}()"
-        ))
-        .execute(conn)
-        .expect("creating the trigger should work");
-        RefusingTrigger { name }
+        // NOT VALID, so adding it does not read the rows already in the table.
+        // New rows are checked either way.
+        change_table(
+            conn,
+            &format!(
+                "ALTER TABLE job_updates ADD CONSTRAINT {name} \
+                 CHECK (pool <> '{pool_name}') NOT VALID"
+            ),
+        )
+        .expect("adding the check constraint should work");
+        RefusingConstraint { name }
     }
 
     fn remove(self, conn: &mut PgConnection) {
-        let _ =
-            diesel::sql_query(format!("DROP TRIGGER {} ON job_updates", self.name)).execute(conn);
-        let _ = diesel::sql_query(format!("DROP FUNCTION {}()", self.name)).execute(conn);
+        let _ = change_table(
+            conn,
+            &format!("ALTER TABLE job_updates DROP CONSTRAINT {}", self.name),
+        );
     }
 }
 
+/// A job the database refuses because of the row itself is the only job that
+/// is given up on. The ones waiting behind it are written.
 #[async_std::test]
 async fn test_a_refused_job_does_not_drop_the_queued_jobs() {
     let db_url = match test_database_url() {
@@ -247,7 +271,7 @@ async fn test_a_refused_job_does_not_drop_the_queued_jobs() {
     let mut conn = connect(&db_url);
     let pool = unique_name("pool");
     let refused_pool = format!("{}-refused", pool);
-    let trigger = RefusingTrigger::install(&mut conn, &refused_pool);
+    let constraint = RefusingConstraint::install(&mut conn, &refused_pool);
 
     // All three jobs are queued before the task starts, so the good job that
     // comes last is waiting in the channel while the refused one fails.
@@ -269,7 +293,7 @@ async fn test_a_refused_job_does_not_drop_the_queued_jobs() {
         "the refused job should not be in the database"
     );
 
-    trigger.remove(&mut conn);
+    constraint.remove(&mut conn);
 }
 
 /// Cuts the connections of everything that calls itself by the given
@@ -344,9 +368,12 @@ async fn test_the_backlog_is_thrown_away_only_after_repeated_failures() {
     // Port 1 is not open, so the writer cannot reach a database at all. No
     // test database is needed for this.
     let db_url = "postgres://127.0.0.1:1/nothing".to_string();
-    // Long enough that only a few attempts happen while the test looks at the
-    // jobs still waiting.
-    let retry_delay = Duration::from_millis(200);
+    let retry_delay = Duration::from_millis(100);
+    // The writer tries right away and then once more per delay, so the attempt
+    // that throws the backlog away is this long after it started. Both bounds
+    // below are counted from there, so the test pins the threshold instead of
+    // waiting out a budget that any number of attempts fits into.
+    let until_discard = retry_delay * (DISCARD_BACKLOG_AFTER_ATTEMPTS - 1);
 
     let (sender, receiver) = async_channel::unbounded();
     for _ in 0..3 {
@@ -355,28 +382,33 @@ async fn test_the_backlog_is_thrown_away_only_after_repeated_failures() {
             .await
             .unwrap();
     }
+    let started = std::time::Instant::now();
     task::spawn(async move { db_writer_task(receiver, &db_url, retry_delay).await });
 
-    // A couple of failed attempts in, the jobs are all still there: the
-    // database may well be back for the next attempt.
-    task::sleep(retry_delay * 2).await;
+    // Shortly before that attempt the jobs are all still there: the database
+    // may well be back for the next one. The writer waits out the delay
+    // between two attempts, so it cannot be further along than this.
+    task::sleep(until_discard - retry_delay / 2).await;
     assert_eq!(
         sender.len(),
         3,
-        "the jobs should still be waiting after a few failed attempts"
+        "the jobs should still be waiting until {} attempts have failed",
+        DISCARD_BACKLOG_AFTER_ATTEMPTS
     );
 
-    // After DISCARD_BACKLOG_AFTER_ATTEMPTS attempts the database has been gone
-    // for a while and the jobs are given up on.
-    let start = std::time::Instant::now();
+    // Once that attempt has failed too the jobs are given up on, and not much
+    // later: the channel has no bound and would grow until the tool runs out
+    // of memory.
+    let deadline = until_discard + Duration::from_secs(2);
     while !sender.is_empty() {
         assert!(
-            start.elapsed() < WAIT,
-            "the {} jobs should have been thrown away after {} failed attempts",
+            started.elapsed() < deadline,
+            "the {} jobs should have been thrown away {:?} after the start, once {} attempts had failed",
             sender.len(),
+            deadline,
             DISCARD_BACKLOG_AFTER_ATTEMPTS,
         );
-        task::sleep(Duration::from_millis(20)).await;
+        task::sleep(Duration::from_millis(10)).await;
     }
 }
 
