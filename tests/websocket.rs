@@ -252,3 +252,42 @@ async fn test_new_client_gets_the_latest_job_of_every_pool() {
         "the older job by the same pool should have been replaced"
     );
 }
+
+#[async_std::test]
+async fn test_a_job_sent_while_nobody_is_connected_arrives_once() {
+    let (addr, sender) = start_server();
+    let pool = unique_name("pool");
+    let next = unique_name("next");
+
+    // Both jobs are sent before any client connects. The server takes them
+    // in one after the other, so once the second one has left the channel,
+    // the server is completely done with the first one. Nothing here connects
+    // to find that out: a client would be one the first job could be sent to.
+    sender.send(real_block_job(&pool)).await.unwrap();
+    sender.send(real_block_job(&next)).await.unwrap();
+    let start = std::time::Instant::now();
+    while !sender.is_empty() {
+        assert!(
+            start.elapsed() < WAIT,
+            "the server should take in jobs while no client is connected"
+        );
+        task::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The first job reaches a client that connects now only among the jobs
+    // every new client gets. As nobody was connected when it came in, it was
+    // not sent out as a new job, too. The server may still be busy with the
+    // second job, and a client that connects while a job is being handled can
+    // get that job twice, so only the first job is counted.
+    let client = TestClient::connect(addr).await;
+    let messages = client.messages_until_quiet().await;
+    let first_job = messages
+        .iter()
+        .filter(|job| job["pool_name"] == Value::from(pool.as_str()))
+        .count();
+    assert_eq!(
+        first_job, 1,
+        "the job sent while nobody was connected should arrive once, got {:?}",
+        messages
+    );
+}
