@@ -8,7 +8,7 @@
 
 use async_channel::{unbounded, Receiver, Sender};
 use async_std::io::BufReader;
-use async_std::net::TcpListener;
+use async_std::net::{Shutdown, TcpListener};
 use async_std::prelude::*;
 use async_std::sync::Arc;
 use async_std::task;
@@ -68,6 +68,8 @@ pub enum Configure {
 pub enum Behaviour {
     /// Speak stratum: answer the handshake, then send a difficulty and a job.
     Stratum(Configure),
+    /// Close the connection again right after accepting it.
+    CloseImmediately,
 }
 
 pub struct FakePool {
@@ -101,7 +103,13 @@ impl FakePool {
                 .expect("the fake pool should be able to accept a connection");
             let stream = Arc::new(stream);
 
-            let Behaviour::Stratum(configure) = behaviour;
+            let configure = match behaviour {
+                Behaviour::CloseImmediately => {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return;
+                }
+                Behaviour::Stratum(configure) => configure,
+            };
 
             // Everything the pool sends goes through one task, so the client
             // sees the lines in the order they were queued.

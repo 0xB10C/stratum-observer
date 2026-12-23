@@ -129,3 +129,16 @@ async fn a_pool_that_ignores_the_configure_still_gets_a_job_through() {
     assert_eq!(job.job.job_id, fake_pool::JOB_ID);
     assert_eq!(encode_hex(job.extranonce1.as_ref()), fake_pool::EXTRANONCE1);
 }
+
+#[async_std::test]
+async fn the_client_gives_up_when_the_pool_closes_the_connection() {
+    let server = FakePool::start(Behaviour::CloseImmediately).await;
+    // No max lifetime, so the closed connection is the only thing that can
+    // end this run. Waiting for the lifetime would take minutes.
+    let pool = pool("Rude Pool", &server.address, None);
+    let (job_sender, _jobs) = unbounded();
+
+    timeout(Duration::from_secs(5), Client::run(&pool, job_sender))
+        .await
+        .expect("the client should notice that the pool closed the connection");
+}
