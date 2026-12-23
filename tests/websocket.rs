@@ -314,3 +314,36 @@ async fn test_two_clients_both_get_a_new_job() {
         Value::from(pool.as_str())
     );
 }
+
+#[async_std::test]
+async fn test_a_leaving_client_does_not_stop_the_others() {
+    let (addr, sender) = start_server();
+    let pool = unique_name("pool");
+    let warmup = unique_name("warmup");
+
+    sender.send(real_block_job(&warmup)).await.unwrap();
+    wait_until_known(addr, &warmup).await;
+    let leaving = connect_subscribed(addr).await;
+    let staying = connect_subscribed(addr).await;
+
+    leaving.hang_up();
+
+    // The server only notices the closed connection while sending, so send
+    // two jobs: the first one runs into the closed connection, the second one
+    // shows that this did not take the server down with it.
+    for _ in 0..2 {
+        sender.send(real_block_job(&pool)).await.unwrap();
+        assert_eq!(
+            staying.next_message().await["pool_name"],
+            Value::from(pool.as_str())
+        );
+    }
+
+    // New clients are still served, too.
+    let joining = connect_subscribed(addr).await;
+    sender.send(real_block_job(&pool)).await.unwrap();
+    assert_eq!(
+        joining.next_message().await["pool_name"],
+        Value::from(pool.as_str())
+    );
+}
