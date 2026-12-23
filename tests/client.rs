@@ -117,3 +117,15 @@ async fn the_client_configures_subscribes_and_authorizes() {
         authorize.id
     );
 }
+
+/// `mining.configure` is optional, so a pool may not answer it at all. The
+/// client has to carry on regardless.
+#[async_std::test]
+async fn a_pool_that_ignores_the_configure_still_gets_a_job_through() {
+    let server = FakePool::start(Behaviour::Stratum(Configure::Ignore)).await;
+    let jobs = run_client(pool("Quiet Pool", &server.address, Some(15)));
+
+    let job = next_job(&jobs).await;
+    assert_eq!(job.job.job_id, fake_pool::JOB_ID);
+    assert_eq!(encode_hex(job.extranonce1.as_ref()), fake_pool::EXTRANONCE1);
+}

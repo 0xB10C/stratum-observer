@@ -58,6 +58,9 @@ pub enum Configure {
     /// Answer it with an empty result, the way a pool that has nothing to
     /// configure does.
     Answer,
+    /// Say nothing at all. `mining.configure` is optional and some pools
+    /// simply ignore it.
+    Ignore,
 }
 
 /// How the fake pool behaves once a client has connected.
@@ -150,6 +153,7 @@ fn answers(line: &str, configure: Configure) -> Vec<String> {
                 r#"{{"id":{},"error":null,"result":{{}}}}"#,
                 id
             ))],
+            Configure::Ignore => vec![],
         },
         "mining.subscribe" => vec![line_of(&format!(
             r#"{{"id":{},"error":null,"result":[[["mining.notify","{}"]],"{}",{}]}}"#,
