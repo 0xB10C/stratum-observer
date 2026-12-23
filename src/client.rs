@@ -672,6 +672,45 @@ mod tests {
     }
 
     #[async_std::test]
+    async fn a_line_that_is_not_json_is_ignored() {
+        let mut h = harness();
+        h.client
+            .parse_message(Ok("not json at all".to_string()))
+            .await;
+        h.client.parse_message(Ok(String::new())).await;
+        h.client
+            .parse_message(Ok(
+                r#"{"method":"mining.notify","params":"not an array"}"#.to_string()
+            ))
+            .await;
+        // An empty channel is not a message either.
+        h.client
+            .parse_message(Err(async_channel::TryRecvError::Empty))
+            .await;
+
+        assert!(h.job_receiver.is_empty(), "no job should come out of this");
+        assert!(
+            h.receiver_shutdown.is_empty(),
+            "a line we can not read is no reason to give up on the pool"
+        );
+        assert!(!h.client.shutting_down);
+    }
+
+    #[async_std::test]
+    async fn an_error_response_is_ignored() {
+        let mut h = harness();
+        h.client
+            .parse_message(Ok(
+                r#"{"id":3,"result":null,"error":{"code":-1,"message":"boom","data":null}}"#
+                    .to_string(),
+            ))
+            .await;
+        assert!(h.job_receiver.is_empty());
+        assert!(h.receiver_shutdown.is_empty());
+        assert!(!h.client.shutting_down);
+    }
+
+    #[async_std::test]
     async fn every_message_gets_its_own_id() {
         let mut h = harness();
         assert_eq!(h.client.message_id, 0);
