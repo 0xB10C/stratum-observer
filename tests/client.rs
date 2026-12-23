@@ -142,3 +142,19 @@ async fn the_client_gives_up_when_the_pool_closes_the_connection() {
         .await
         .expect("the client should notice that the pool closed the connection");
 }
+
+#[async_std::test]
+async fn the_client_hangs_up_once_the_connection_is_too_old() {
+    let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
+    let pool = pool("Short Lived", &server.address, Some(1));
+    let (job_sender, _jobs) = unbounded();
+
+    timeout(Duration::from_secs(5), Client::run(&pool, job_sender))
+        .await
+        .expect("the client should hang up once the connection reached its age");
+
+    timeout(SOON, server.client_gone.recv())
+        .await
+        .expect("the pool should see the connection go away")
+        .expect("the channel should still be open");
+}

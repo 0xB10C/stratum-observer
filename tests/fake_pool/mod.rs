@@ -77,6 +77,8 @@ pub struct FakePool {
     pub address: String,
     /// Every line the pool read from the client, in the order they arrived.
     pub requests: Receiver<String>,
+    /// Gets a message once the client closed its end of the connection.
+    pub client_gone: Receiver<()>,
     /// Lines for the pool to send to the client. Each one needs its own
     /// newline at the end.
     pub to_client: Sender<String>,
@@ -93,6 +95,7 @@ impl FakePool {
             .expect("the fake pool should have an address")
             .to_string();
         let (request_sender, requests) = unbounded();
+        let (gone_sender, client_gone) = unbounded();
         let (to_client, outgoing) = unbounded::<String>();
         let answer_sender = to_client.clone();
 
@@ -137,11 +140,13 @@ impl FakePool {
                     }
                 }
             }
+            let _ = gone_sender.send(()).await;
         });
 
         FakePool {
             address,
             requests,
+            client_gone,
             to_client,
         }
     }
