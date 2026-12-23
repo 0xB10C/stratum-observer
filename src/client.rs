@@ -736,6 +736,87 @@ mod tests {
         assert!(!h.client.shutting_down);
     }
 
+    /// The timeouts the client runs with when a pool does not ask for a
+    /// shorter connection lifetime.
+    fn default_timeouts() -> (u32, Duration) {
+        (
+            STRATUM_CONNECTION_MAX_LIFETIME_SECONDS,
+            Duration::from_secs(STRATUM_JOB_TIMEOUT_SECONDS),
+        )
+    }
+
+    #[test]
+    fn a_young_connection_with_fresh_jobs_stays_open() {
+        let (max_lifetime, job_timeout) = default_timeouts();
+        assert_eq!(
+            should_disconnect(TimeDelta::zero(), max_lifetime, None, job_timeout),
+            None
+        );
+        assert_eq!(
+            should_disconnect(
+                TimeDelta::seconds(300),
+                max_lifetime,
+                Some(Duration::from_secs(10)),
+                job_timeout
+            ),
+            None
+        );
+        // Being exactly at a limit is not being past it.
+        assert_eq!(
+            should_disconnect(
+                TimeDelta::seconds(590),
+                max_lifetime,
+                Some(Duration::from_secs(60)),
+                job_timeout
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_connection_that_is_too_old_is_closed() {
+        let (max_lifetime, job_timeout) = default_timeouts();
+        assert_eq!(
+            should_disconnect(TimeDelta::seconds(591), max_lifetime, None, job_timeout),
+            Some(DisconnectReason::MaxLifetime)
+        );
+        // A pool can ask for a shorter lifetime than the default.
+        assert_eq!(
+            should_disconnect(TimeDelta::seconds(2), 1, None, job_timeout),
+            Some(DisconnectReason::MaxLifetime)
+        );
+        // When both reasons apply, the age of the connection is the one reported.
+        assert_eq!(
+            should_disconnect(
+                TimeDelta::seconds(591),
+                max_lifetime,
+                Some(Duration::from_secs(600)),
+                job_timeout
+            ),
+            Some(DisconnectReason::MaxLifetime)
+        );
+    }
+
+    #[test]
+    fn a_connection_without_new_jobs_is_closed() {
+        let (max_lifetime, job_timeout) = default_timeouts();
+        assert_eq!(
+            should_disconnect(
+                TimeDelta::seconds(100),
+                max_lifetime,
+                Some(Duration::from_secs(61)),
+                job_timeout
+            ),
+            Some(DisconnectReason::JobTimeout)
+        );
+        // As long as no job has arrived at all we wait: the handshake with the
+        // pool may still be going on.
+        assert_eq!(
+            should_disconnect(TimeDelta::seconds(300), max_lifetime, None, job_timeout),
+            None
+        );
+    }
+
     #[async_std::test]
     async fn every_message_gets_its_own_id() {
         let mut h = harness();
