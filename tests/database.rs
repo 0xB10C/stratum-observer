@@ -7,12 +7,13 @@
 
 mod common;
 
+use async_std::future::timeout;
 use async_std::task;
 use common::*;
 use diesel::prelude::*;
 use diesel_migrations::MigrationHarness;
 use std::time::Duration;
-use stratum_observer::database::{db_writer_task, MIGRATIONS};
+use stratum_observer::database::{db_writer_task, DISCARD_BACKLOG_AFTER_ATTEMPTS, MIGRATIONS};
 use stratum_observer::schema::job_updates;
 use stratum_observer::types::{JobUpdate, NewJobUpdate, StoredJobUpdate};
 
@@ -111,6 +112,48 @@ fn assert_row_matches_job(row: &StoredJobUpdate, job: &JobUpdate<'_>) {
     assert_eq!(row.coinbase_height, expected.coinbase_height);
 }
 
+/// A database that cannot be reached is tried again and again, as it may come
+/// back. Once nobody sends jobs anymore and none are left, there is nothing to
+/// wait for and the writer stops.
+#[async_std::test]
+async fn test_an_unreachable_database_is_retried() {
+    // Port 1 is not open, so the writer cannot reach a database at all. No
+    // test database is needed for this.
+    let db_url = "postgres://127.0.0.1:1/nothing".to_string();
+
+    let (sender, receiver) = async_channel::unbounded();
+    sender
+        .send(real_block_job(&unique_name("pool")))
+        .await
+        .unwrap();
+
+    // The writer runs on a thread of its own and says so when it returns. A
+    // writer that tries again and again without ever waiting keeps only that
+    // thread busy, so this test can still give up on it. A writer that panics
+    // drops the sender of `stopped` without sending, which fails the test,
+    // too.
+    let (stopped_sender, stopped) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        task::block_on(db_writer_task(receiver, &db_url, RETRY_DELAY));
+        let _ = stopped_sender.send_blocking(());
+    });
+
+    // Long enough for several attempts.
+    task::sleep(Duration::from_millis(300)).await;
+    match stopped.try_recv() {
+        Err(async_channel::TryRecvError::Empty) => (),
+        Ok(()) => panic!("the writer should keep trying the database while jobs may still come"),
+        Err(async_channel::TryRecvError::Closed) => panic!("the writer should not panic"),
+    }
+
+    // Nobody sends jobs anymore, for example because the main task stopped.
+    drop(sender);
+    timeout(WAIT, stopped.recv())
+        .await
+        .expect("the writer should stop once nobody sends jobs anymore")
+        .expect("the writer should not panic");
+}
+
 #[async_std::test]
 async fn test_jobs_are_written_to_the_database() {
     let db_url = match test_database_url() {
@@ -162,6 +205,181 @@ async fn test_jobs_are_written_to_the_database() {
     );
 }
 
+/// Makes the database refuse the rows of one pool, so a test can see what the
+/// writer task does with a job it cannot insert. The rows of the other tests
+/// are not touched.
+struct RefusingTrigger {
+    name: String,
+}
+
+impl RefusingTrigger {
+    fn install(conn: &mut PgConnection, pool_name: &str) -> RefusingTrigger {
+        let name = unique_name("refuse").replace('-', "_");
+        diesel::sql_query(format!(
+            "CREATE FUNCTION {name}() RETURNS trigger AS $$ BEGIN \
+             IF NEW.pool = '{pool_name}' THEN RAISE EXCEPTION 'test: this row is refused'; \
+             END IF; RETURN NEW; END; $$ LANGUAGE plpgsql"
+        ))
+        .execute(conn)
+        .expect("creating the trigger function should work");
+        diesel::sql_query(format!(
+            "CREATE TRIGGER {name} BEFORE INSERT ON job_updates \
+             FOR EACH ROW EXECUTE FUNCTION {name}()"
+        ))
+        .execute(conn)
+        .expect("creating the trigger should work");
+        RefusingTrigger { name }
+    }
+
+    fn remove(self, conn: &mut PgConnection) {
+        let _ =
+            diesel::sql_query(format!("DROP TRIGGER {} ON job_updates", self.name)).execute(conn);
+        let _ = diesel::sql_query(format!("DROP FUNCTION {}()", self.name)).execute(conn);
+    }
+}
+
+#[async_std::test]
+async fn test_a_refused_job_does_not_drop_the_queued_jobs() {
+    let db_url = match test_database_url() {
+        Some(url) => url,
+        None => return,
+    };
+    let mut conn = connect(&db_url);
+    let pool = unique_name("pool");
+    let refused_pool = format!("{}-refused", pool);
+    let trigger = RefusingTrigger::install(&mut conn, &refused_pool);
+
+    // All three jobs are queued before the task starts, so the good job that
+    // comes last is waiting in the channel while the refused one fails.
+    let (sender, receiver) = async_channel::unbounded();
+    sender.send(real_block_job(&pool)).await.unwrap();
+    sender.send(real_block_job(&refused_pool)).await.unwrap();
+    sender.send(real_block_job(&pool)).await.unwrap();
+    let url = db_url.clone();
+    task::spawn(async move { db_writer_task(receiver, &url, RETRY_DELAY).await });
+
+    let rows = wait_for_rows(&mut conn, &pool, 2).await;
+    assert_eq!(
+        rows.len(),
+        2,
+        "only the refused job should be lost, not the ones queued behind it"
+    );
+    assert!(
+        rows_of_pool(&mut conn, &refused_pool).is_empty(),
+        "the refused job should not be in the database"
+    );
+
+    trigger.remove(&mut conn);
+}
+
+/// Cuts the connections of everything that calls itself by the given
+/// application name, the way a restart of the database or a firewall does.
+/// Returns how many connections were cut.
+fn terminate_connections(conn: &mut PgConnection, application_name: &str) -> usize {
+    #[derive(diesel::QueryableByName)]
+    struct Terminated {
+        #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Bool>)]
+        terminated: Option<bool>,
+    }
+
+    diesel::sql_query(format!(
+        "SELECT pg_terminate_backend(pid) AS terminated FROM pg_stat_activity \
+         WHERE pid <> pg_backend_pid() AND datname = current_database() \
+         AND application_name = '{}'",
+        application_name
+    ))
+    .load::<Terminated>(conn)
+    .expect("cutting the connections should work")
+    .iter()
+    .filter(|row| row.terminated == Some(true))
+    .count()
+}
+
+/// A connection to the database can be cut while the tool runs: the database
+/// is restarted, or something in between drops the connection. The writer has
+/// to open a new one, instead of giving up on every job from then on.
+#[async_std::test]
+async fn test_the_writer_reconnects_after_the_connection_was_cut() {
+    let db_url = match test_database_url() {
+        Some(url) => url,
+        None => return,
+    };
+    let mut conn = connect(&db_url);
+    let pool = unique_name("pool");
+    // The writer says who it is on its connection, so this test only cuts its
+    // own connection and leaves the tests running next to it alone.
+    let application_name = unique_name("writer").replace('-', "_");
+    let writer_url = format!("{}?application_name={}", db_url, application_name);
+
+    let (sender, receiver) = async_channel::unbounded();
+    sender.send(real_block_job(&pool)).await.unwrap();
+    task::spawn(async move { db_writer_task(receiver, &writer_url, RETRY_DELAY).await });
+    wait_for_rows(&mut conn, &pool, 1).await;
+
+    assert_eq!(
+        terminate_connections(&mut conn, &application_name),
+        1,
+        "the connection of the writer should have been cut"
+    );
+
+    // The job that is on its way when the connection is cut goes down with it.
+    // The ones after it are written once the writer has reconnected.
+    sender.send(real_block_job(&pool)).await.unwrap();
+    sender.send(real_block_job(&pool)).await.unwrap();
+
+    let rows = wait_for_rows(&mut conn, &pool, 2).await;
+    assert_eq!(
+        rows.len(),
+        2,
+        "the job sent after the cut should be in the database"
+    );
+}
+
+/// The jobs waiting for a database that cannot be reached are thrown away at
+/// some point: the channel they sit in has no bound and would grow until the
+/// tool runs out of memory. As long as the database may just be restarting,
+/// they are kept.
+#[async_std::test]
+async fn test_the_backlog_is_thrown_away_only_after_repeated_failures() {
+    // Port 1 is not open, so the writer cannot reach a database at all. No
+    // test database is needed for this.
+    let db_url = "postgres://127.0.0.1:1/nothing".to_string();
+    // Long enough that only a few attempts happen while the test looks at the
+    // jobs still waiting.
+    let retry_delay = Duration::from_millis(200);
+
+    let (sender, receiver) = async_channel::unbounded();
+    for _ in 0..3 {
+        sender
+            .send(real_block_job(&unique_name("pool")))
+            .await
+            .unwrap();
+    }
+    task::spawn(async move { db_writer_task(receiver, &db_url, retry_delay).await });
+
+    // A couple of failed attempts in, the jobs are all still there: the
+    // database may well be back for the next attempt.
+    task::sleep(retry_delay * 2).await;
+    assert_eq!(
+        sender.len(),
+        3,
+        "the jobs should still be waiting after a few failed attempts"
+    );
+
+    // After DISCARD_BACKLOG_AFTER_ATTEMPTS attempts the database has been gone
+    // for a while and the jobs are given up on.
+    let start = std::time::Instant::now();
+    while !sender.is_empty() {
+        assert!(
+            start.elapsed() < WAIT,
+            "the {} jobs should have been thrown away after {} failed attempts",
+            sender.len(),
+            DISCARD_BACKLOG_AFTER_ATTEMPTS,
+        );
+        task::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Nothing has gone wrong when the writer starts, so the first job is written
 /// right away instead of waiting out the delay between two attempts.
 #[async_std::test]
@@ -188,4 +406,31 @@ async fn test_the_first_job_does_not_wait_for_the_retry_delay() {
         );
         task::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[async_std::test]
+async fn test_closed_job_channel_stops_the_writer() {
+    let db_url = match test_database_url() {
+        Some(url) => url,
+        None => return,
+    };
+    let mut conn = connect(&db_url);
+    let pool = unique_name("pool");
+
+    let (sender, receiver) = async_channel::unbounded();
+    sender.send(real_block_job(&pool)).await.unwrap();
+    // Nobody sends jobs anymore, for example because the main task stopped.
+    drop(sender);
+
+    // The writer runs in this test rather than in a task of its own, so a
+    // panic in the writer fails the test.
+    timeout(WAIT, db_writer_task(receiver, &db_url, RETRY_DELAY))
+        .await
+        .expect("the writer should stop once nobody sends jobs anymore");
+
+    assert_eq!(
+        rows_of_pool(&mut conn, &pool).len(),
+        1,
+        "the job that was still queued should have been written before the writer stopped"
+    );
 }

@@ -93,6 +93,19 @@ impl TestClient {
         );
     }
 
+    /// Waits until the server has closed the connection, without another
+    /// message coming in first.
+    async fn wait_until_disconnected(&self) {
+        let next = timeout(WAIT, self.messages.recv())
+            .await
+            .expect("the server should close the connection");
+        assert!(
+            next.is_err(),
+            "the client should not get another message, got {:?}",
+            next
+        );
+    }
+
     fn hang_up(self) {
         let _ = self.connection.shutdown(std::net::Shutdown::Both);
     }
@@ -348,6 +361,23 @@ async fn test_a_leaving_client_does_not_stop_the_others() {
     );
 }
 
+/// An address that is already taken is the usual reason the server cannot
+/// start - another copy of the tool is running, for example. The task says so
+/// instead of looking like a server that is up.
+#[async_std::test]
+async fn test_an_address_in_use_is_reported() {
+    let taken = TcpListener::bind("127.0.0.1:0").expect("binding a free port should work");
+    let addr = taken.local_addr().expect("the port that was picked");
+    let (_sender, receiver) = async_channel::unbounded();
+
+    let error = timeout(WAIT, websocket_sender_task(receiver, &addr.to_string()))
+        .await
+        .expect("an address that is in use should be reported right away")
+        .expect_err("the address is taken, so the server cannot start");
+
+    assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+}
+
 /// On an address it can use, the task serves the jobs: a client connecting
 /// there gets them.
 #[async_std::test]
@@ -361,8 +391,11 @@ async fn test_the_server_listens_on_the_address_it_is_given() {
     let pool = unique_name("pool");
     let (sender, receiver) = async_channel::unbounded();
     sender.send(real_block_job(&pool)).await.unwrap();
-    let mut server =
-        task::spawn(async move { websocket_sender_task(receiver, &addr.to_string()).await });
+    let mut server = task::spawn(async move {
+        websocket_sender_task(receiver, &addr.to_string())
+            .await
+            .expect("a free address should work")
+    });
 
     // Binding happens in the task, so the address takes a moment to answer.
     let start = std::time::Instant::now();
@@ -389,4 +422,41 @@ async fn test_the_server_listens_on_the_address_it_is_given() {
         timeout(QUIET, &mut server).await.is_err(),
         "the server should still be running"
     );
+}
+
+#[async_std::test]
+async fn test_closed_job_channel_does_not_crash_the_server() {
+    let panics_before = count_panics();
+    let (addr, sender) = start_server();
+    let warmup = unique_name("warmup");
+
+    sender.send(real_block_job(&warmup)).await.unwrap();
+    wait_until_known(addr, &warmup).await;
+
+    let client = connect_subscribed(addr).await;
+
+    // Nobody sends jobs anymore, for example because the main task stopped.
+    drop(sender);
+
+    // The task that reads the jobs ends over the closed channel, by panicking
+    // or by returning, and only then are the connected clients let go. So
+    // once this client is disconnected, a panic would have happened already.
+    // This is the part of the test that tells the two apart.
+    client.wait_until_disconnected().await;
+    assert_eq!(
+        count_panics(),
+        panics_before,
+        "the closed job channel should not have made a task panic"
+    );
+
+    // Apart from that, the clients see the same with and without a panic: a
+    // new client still gets the jobs the server knows and is then let go.
+    let snapshot = job_snapshot(addr).await;
+    assert_eq!(
+        snapshot.len(),
+        1,
+        "a new client should still get the known job, got {:?}",
+        snapshot
+    );
+    assert_eq!(snapshot[0]["pool_name"], Value::from(warmup.as_str()));
 }

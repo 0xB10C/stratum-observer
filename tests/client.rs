@@ -87,10 +87,39 @@ async fn a_job_from_the_pool_becomes_a_job_update() {
     assert_eq!(coinbase.output_count, fake_pool::COINBASE_OUTPUT_COUNT);
 }
 
+/// A pool may hand out a new extranonce in the middle of a session. From then
+/// on it builds its coinbases with that one.
+#[async_std::test]
+async fn a_new_extranonce_is_used_for_the_jobs_that_follow() {
+    let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
+    let jobs = run_client(pool("Fake Pool", &server.address, Some(15)));
+
+    let first = next_job(&jobs).await;
+    assert_eq!(
+        encode_hex(first.extranonce1.as_ref()),
+        fake_pool::EXTRANONCE1
+    );
+
+    for line in [
+        fake_pool::set_extranonce("aabbccddee", 2),
+        fake_pool::notify(),
+    ] {
+        server
+            .to_client
+            .send(format!("{}\n", line))
+            .await
+            .expect("the pool should be able to send to the client");
+    }
+
+    let second = next_job(&jobs).await;
+    assert_eq!(encode_hex(second.extranonce1.as_ref()), "aabbccddee");
+    assert_eq!(second.extranonce2_size, 2);
+}
+
 #[async_std::test]
 async fn the_client_configures_subscribes_and_authorizes() {
     let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
-    // Hold on to the jobs, so the client has somewhere to send them.
+    // Hold on to the jobs: a client nobody listens to gives up.
     let _jobs = run_client(pool("Fake Pool", &server.address, Some(15)));
 
     let configure = next_request(&server).await;
@@ -133,6 +162,21 @@ async fn a_pool_that_ignores_the_configure_still_gets_a_job_through() {
     assert_eq!(encode_hex(job.extranonce1.as_ref()), fake_pool::EXTRANONCE1);
 }
 
+/// The jobs are the whole point of a connection, so a client whose jobs go
+/// nowhere stops and lets the caller decide what to do.
+#[async_std::test]
+async fn the_client_stops_when_nobody_listens_for_its_jobs() {
+    let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
+    // No max lifetime: only the jobs going nowhere can end this run.
+    let pool = pool("Fake Pool", &server.address, None);
+    let (job_sender, jobs) = unbounded::<JobUpdate<'static>>();
+    drop(jobs);
+
+    timeout(SOON, Client::run(&pool, job_sender))
+        .await
+        .expect("the client should stop once there is nobody to send jobs to");
+}
+
 #[async_std::test]
 async fn the_client_gives_up_when_the_pool_closes_the_connection() {
     let server = FakePool::start(Behaviour::CloseImmediately).await;
@@ -144,6 +188,32 @@ async fn the_client_gives_up_when_the_pool_closes_the_connection() {
     timeout(Duration::from_secs(5), Client::run(&pool, job_sender))
         .await
         .expect("the client should notice that the pool closed the connection");
+}
+
+/// A pool that hangs up on a connection it has been serving. Nothing more is
+/// sent on it afterwards, so only the closed connection itself can tell the
+/// client to stop.
+///
+/// This test passes with the old reader, too: the moment in which another task
+/// holds the client is too short to hit here. The unit test
+/// `the_client_is_shut_down_even_while_it_is_busy` is the one that guards the
+/// fix; this one shows the whole client stopping on a closed connection.
+#[async_std::test]
+async fn the_client_gives_up_when_the_pool_hangs_up_on_a_working_connection() {
+    let server = FakePool::start(Behaviour::CloseAfterHandshake).await;
+    // No max lifetime and no job timeout to fall back on: waiting for either
+    // would take minutes.
+    let pool = pool("Fickle Pool", &server.address, None);
+    let (job_sender, jobs) = unbounded();
+
+    let run = task::spawn(async move { Client::run(&pool, job_sender).await });
+    // The job the pool sent before hanging up still gets through.
+    let job = next_job(&jobs).await;
+    assert_eq!(job.job.job_id, fake_pool::JOB_ID);
+
+    timeout(Duration::from_secs(5), run)
+        .await
+        .expect("the client should notice that the pool hung up");
 }
 
 #[async_std::test]
@@ -160,6 +230,30 @@ async fn the_client_hangs_up_once_the_connection_is_too_old() {
         .await
         .expect("the pool should see the connection go away")
         .expect("the channel should still be open");
+}
+
+/// Once the client has stopped, nothing of it keeps running. The jobs channel
+/// closes as soon as the last task holding the client has ended, so it tells
+/// us whether one of them is still around.
+#[async_std::test]
+async fn nothing_of_the_client_keeps_running_once_it_has_stopped() {
+    let server = FakePool::start(Behaviour::CloseImmediately).await;
+    // No max lifetime: a task that keeps going would only end with it, which
+    // takes minutes.
+    let pool = pool("Rude Pool", &server.address, None);
+    let (job_sender, jobs) = unbounded();
+
+    timeout(Duration::from_secs(5), Client::run(&pool, job_sender))
+        .await
+        .expect("the client should notice that the pool closed the connection");
+
+    assert!(
+        timeout(SOON, jobs.recv())
+            .await
+            .expect("the jobs channel should close before the timeout")
+            .is_err(),
+        "no job should arrive from a pool that closed the connection"
+    );
 }
 
 /// How a client run against a port that refuses the first connection ended.
@@ -225,4 +319,16 @@ async fn the_client_keeps_trying_a_pool_that_refuses_the_connection() {
         }
     }
     panic!("another socket took the port every time the test tried");
+}
+
+/// An endpoint we can not even work out an address for must not take the pool
+/// down: the caller of `run` keeps calling it, so returning lets it try again.
+#[async_std::test]
+async fn the_client_returns_on_an_endpoint_it_can_not_resolve() {
+    let pool = pool("Broken Endpoint", "not-an-endpoint", None);
+    let (job_sender, _jobs) = unbounded();
+
+    timeout(SOON, Client::run(&pool, job_sender))
+        .await
+        .expect("the client should return so that the caller can try again");
 }

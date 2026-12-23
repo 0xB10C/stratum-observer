@@ -5,23 +5,43 @@ use async_channel::Receiver;
 use async_std::sync::Arc;
 use async_std::sync::RwLock;
 use async_std::task;
-use log::{debug, error, info, warn};
+use log::{debug, info, warn};
 use std::collections::BTreeMap;
-use std::net::TcpListener;
-use tungstenite::accept;
+use std::net::{TcpListener, TcpStream};
+use tungstenite::{accept, WebSocket};
 
-/// Binds a websocket server to the given address and sends all jobs it
-/// receives to the connected websocket clients.
-pub async fn websocket_sender_task(receiver: Receiver<JobUpdate<'static>>, ws_addr: &str) {
-    info!("Starting websocket server on {}", ws_addr);
-    let listener = match TcpListener::bind(ws_addr) {
-        Ok(l) => l,
+/// Serializes a job and sends it into the websocket. Returns false if the job
+/// could not be sent, which usually means the connection is gone.
+fn send_job(websocket: &mut WebSocket<TcpStream>, job: &JobUpdate) -> bool {
+    let msg = match serde_json::to_string::<JobUpdateJson>(&job.clone().into()) {
+        Ok(msg) => msg,
         Err(e) => {
-            error!("Could not start websocket server on {}: {}", ws_addr, e);
-            return;
+            warn!("Could not serialize JobUpdateJson to JSON: {}", e);
+            // A job we can't serialize is skipped, the connection is still fine.
+            return true;
         }
     };
-    websocket_sender_task_with_listener(receiver, listener).await
+    if let Err(e) = websocket.send(tungstenite::Message::Text(msg)) {
+        debug!(
+            "Could not send '{}' job update to websocket: {}. Connection probably closed.",
+            job.pool.name, e
+        );
+        return false;
+    }
+    true
+}
+
+/// Binds a websocket server to the given address and sends all jobs it
+/// receives to the connected websocket clients. Hands back the error when the
+/// address cannot be used, so the caller can say so and stop.
+pub async fn websocket_sender_task(
+    receiver: Receiver<JobUpdate<'static>>,
+    ws_addr: &str,
+) -> Result<(), std::io::Error> {
+    info!("Starting websocket server on {}", ws_addr);
+    let listener = TcpListener::bind(ws_addr)?;
+    websocket_sender_task_with_listener(receiver, listener).await;
+    Ok(())
 }
 
 /// Sends all jobs it receives to the clients connecting to the already bound
@@ -45,7 +65,13 @@ pub async fn websocket_sender_task_with_listener(
     let recent_jobs_write = recent_jobs_rwl_arc.clone();
     task::spawn(async move {
         loop {
-            let job = receiver.recv().await.unwrap();
+            let job = match receiver.recv().await {
+                Ok(job) => job,
+                Err(e) => {
+                    info!("Stopped reading jobs for the websocket clients: {}", e);
+                    return;
+                }
+            };
             {
                 // store the most recent job in a map to be able to send
                 // it to newly connecting clients
@@ -53,12 +79,17 @@ pub async fn websocket_sender_task_with_listener(
                 recent_jobs_.insert(job.pool.name.clone(), job.clone());
             }
             if sender.receiver_count() > 0 {
-                sender.broadcast(job.clone()).await.unwrap();
-                debug!(
-                    "broadcast new job by '{}' to {} websocket thread(s)",
-                    job.pool.name,
-                    sender.receiver_count()
-                );
+                match sender.broadcast(job.clone()).await {
+                    Ok(_) => debug!(
+                        "broadcast new job by '{}' to {} websocket thread(s)",
+                        job.pool.name,
+                        sender.receiver_count()
+                    ),
+                    Err(e) => warn!(
+                        "Could not broadcast the job by '{}' to the websocket thread(s): {}",
+                        job.pool.name, e
+                    ),
+                }
             }
         }
     });
@@ -86,66 +117,50 @@ pub async fn websocket_sender_task_with_listener(
         let mut r = inactive_broadcast_receiver.clone().activate();
         let recent_jobs_read = recent_jobs_rwl_arc.clone();
         task::spawn(async move {
-            match accept(stream) {
-                Ok(mut websocket) => {
-                    debug!(
-                        "Accepted new websocket connection: connections={}",
-                        r.receiver_count()
-                    );
-
-                    // send recent jobs when websocket is opened
-                    {
-                        let recent_jobs_ = recent_jobs_read.read().await;
-                        for job in recent_jobs_.values() {
-                            // TODO: deduplicate sending jobs into websocket code
-                            match serde_json::to_string::<JobUpdateJson>(&job.clone().into()) {
-                                Ok(msg) => {
-                                    if let Err(e) = websocket.send(tungstenite::Message::Text(msg))
-                                    {
-                                        debug!("Could not send '{}' job update to websocket: {}. Connection probably closed.", job.pool.name, e);
-                                        // Try our best to close and flush the websocket. If we can't,
-                                        // we can't..
-                                        let _ = websocket.close(None);
-                                        let _ = websocket.flush();
-                                        break;
-                                    }
-                                }
-                                Err(e) => {
-                                    warn!("Could not serialize JobUpdateJson to JSON: {}", e)
-                                }
-                            }
-                        }
-                    }
-
-                    // continuesly send new jobs
-                    loop {
-                        let job = match r.recv().await {
-                            Ok(j) => j,
-                            Err(e) => {
-                                warn!("Could not receive broadcast-job for websocket: {}", e);
-                                break;
-                            }
-                        };
-                        // TODO: deduplicate sending jobs into websocket code
-                        match serde_json::to_string::<JobUpdateJson>(&job.clone().into()) {
-                            Ok(msg) => {
-                                if let Err(e) = websocket.send(tungstenite::Message::Text(msg)) {
-                                    debug!("Could not send '{}' job update to websocket: {}. Connection probably closed.", job.pool.name, e);
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                warn!("Could not serialize JobUpdateJson to JSON: {}", e)
-                            }
-                        }
-                    }
-                    let _ = websocket.close(None);
-                    let _ = websocket.flush();
-                }
+            let mut websocket = match accept(stream) {
+                Ok(websocket) => websocket,
                 Err(e) => {
                     warn!("Failed to open websocket on incoming connection: {}", e);
+                    return;
+                }
+            };
+            debug!(
+                "Accepted new websocket connection: connections={}",
+                r.receiver_count()
+            );
+
+            // send recent jobs when websocket is opened
+            let mut connected = true;
+            {
+                let recent_jobs_ = recent_jobs_read.read().await;
+                for job in recent_jobs_.values() {
+                    if !send_job(&mut websocket, job) {
+                        connected = false;
+                        break;
+                    }
                 }
             }
+
+            // continuesly send new jobs
+            if connected {
+                loop {
+                    let job = match r.recv().await {
+                        Ok(j) => j,
+                        Err(e) => {
+                            warn!("Could not receive broadcast-job for websocket: {}", e);
+                            break;
+                        }
+                    };
+                    if !send_job(&mut websocket, &job) {
+                        break;
+                    }
+                }
+            }
+
+            // Try our best to close and flush the websocket. If we can't,
+            // we can't..
+            let _ = websocket.close(None);
+            let _ = websocket.flush();
         });
     }
     info!("Stopped accepting websocket connections");

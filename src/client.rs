@@ -1,7 +1,7 @@
 use crate::types::{JobUpdate, Pool};
 use crate::utils;
 use async_channel::{bounded, Receiver, Sender};
-use async_std::net::Shutdown;
+use async_std::net::{Shutdown, ToSocketAddrs};
 use async_std::{
     io::BufReader,
     net::TcpStream,
@@ -13,7 +13,6 @@ use chrono::prelude::*;
 use chrono::TimeDelta;
 use log::warn;
 use log::{debug, error, info};
-use std::net::ToSocketAddrs;
 use std::time::{Duration, Instant};
 use sv1_api::{
     client_to_server,
@@ -28,6 +27,9 @@ const USER_AGENT: &str = "stratum-observer";
 const STRATUM_JOB_TIMEOUT_SECONDS: u64 = 60;
 /// The default max lifetime of a connection to a stratum server.
 const STRATUM_CONNECTION_MAX_LIFETIME_SECONDS: u32 = 590; // just below 10 minutes as some pools disconnect after 10 minutes
+/// How long to wait before handing a pool whose address we could not work out
+/// back to the caller, so it doesn't retry in a tight loop.
+const ENDPOINT_RETRY_DELAY_SECONDS: u64 = 3;
 
 /// Why the client gives up on a connection to a pool.
 #[derive(Debug, PartialEq, Eq)]
@@ -114,8 +116,30 @@ impl Client<'static> {
     }
 
     pub async fn run(pool: &Pool, job_sender: Sender<JobUpdate<'static>>) {
-        // TODO: handle errors
-        let socket = pool.endpoint.to_socket_addrs().unwrap().next().unwrap();
+        // We can't do anything without an address to connect to. Return, so
+        // the caller can call us again - the endpoint may be a name that only
+        // resolves later, or the configuration may be fixed in the meantime.
+        let socket = match pool.endpoint.to_socket_addrs().await {
+            Ok(mut addresses) => match addresses.next() {
+                Some(socket) => socket,
+                None => {
+                    error!(
+                        "No address found for pool '{}' ({}).",
+                        pool.name, pool.endpoint
+                    );
+                    task::sleep(Duration::from_secs(ENDPOINT_RETRY_DELAY_SECONDS)).await;
+                    return;
+                }
+            },
+            Err(e) => {
+                error!(
+                    "Could not look up the address of pool '{}' ({}): {}",
+                    pool.name, pool.endpoint, e
+                );
+                task::sleep(Duration::from_secs(ENDPOINT_RETRY_DELAY_SECONDS)).await;
+                return;
+            }
+        };
 
         let stream = loop {
             match TcpStream::connect(socket).await {
@@ -170,10 +194,7 @@ impl Client<'static> {
                     }
                 }
             }
-            if let Some(mut self_) = cloned.try_lock() {
-                debug!("Stream with '{}' closed", self_.pool.name);
-                self_.shutdown().await;
-            }
+            Client::shut_down_shared(&cloned).await;
         });
 
         // Outbound message send task
@@ -204,6 +225,12 @@ impl Client<'static> {
         task::spawn(async move {
             loop {
                 if let Some(mut self_) = cloned.try_lock() {
+                    // The client has already been stopped elsewhere, for
+                    // example because the pool closed the connection. Hand on
+                    // the messages that did arrive before stopping.
+                    if self_.shutting_down && self_.receiver_incoming.is_empty() {
+                        break;
+                    }
                     let incoming = self_.receiver_incoming.try_recv();
                     self_.parse_message(incoming).await;
 
@@ -231,7 +258,7 @@ impl Client<'static> {
                                 self_.pool.name, STRATUM_JOB_TIMEOUT_SECONDS
                             ),
                         }
-                        self_.shutdown().await;
+                        self_.shutdown();
                         break;
                     }
                 }
@@ -281,6 +308,16 @@ impl Client<'static> {
         }
     }
 
+    /// Shuts down a client that the tasks of a connection share. Waits for the
+    /// client to be free: skipping the shutdown because another task happens to
+    /// hold it would leave us sitting on a connection that is already gone.
+    /// Waiting is safe, as the other tasks only hold the client briefly.
+    async fn shut_down_shared(client: &Arc<Mutex<Client<'static>>>) {
+        let mut client = client.lock().await;
+        debug!("Stopping the client for '{}'", client.pool.name);
+        client.shutdown();
+    }
+
     async fn parse_message(
         &mut self,
         incoming_message: Result<String, async_channel::TryRecvError>,
@@ -309,20 +346,23 @@ impl Client<'static> {
         debug!("sending to {}: {}", self.pool.name, content);
         if let Err(e) = self.sender_outgoing.send(format!("{}\n", content)).await {
             warn!("could not send message to '{}': {}", self.pool.name, e);
-            self.shutdown().await;
+            self.shutdown();
         } else {
             self.message_id += 1;
         }
     }
 
     pub async fn send_subscribe(&mut self) {
-        loop {
-            if let ClientStatus::Configured = self.status {
-                break;
-            }
+        // Subscribing before the configure is an error, which we report rather
+        // than wait out: nothing here can change the status of the client.
+        let subscribe = self.subscribe(self.message_id, None);
+        match subscribe {
+            Ok(subscribe) => self.send_message(&subscribe).await,
+            Err(e) => warn!(
+                "could not build the subscribe message for '{}': {}",
+                self.pool.name, e
+            ),
         }
-        let subscribe = self.subscribe(self.message_id, None).unwrap();
-        self.send_message(&subscribe).await;
     }
 
     pub async fn send_authorize(&mut self) {
@@ -344,15 +384,24 @@ impl Client<'static> {
         // configure message.
         self.status = ClientStatus::Configured;
     }
+}
 
-    pub async fn shutdown(&mut self) {
+impl<'a> Client<'a> {
+    /// Stops the client: the tasks around the connection wind down and
+    /// [Client::run] returns, so the caller can open a new connection. Takes
+    /// no await, so the message handlers can call it too.
+    pub fn shutdown(&mut self) {
         if !self.shutting_down {
             self.sender_outgoing.close();
             self.receiver_incoming.close();
-            self.sender_shutdown
-                .send(true)
-                .await
-                .expect("Could not send shutdown");
+            // The channel takes one shutdown and we only ever send one, so an
+            // error here means nobody is waiting for it any more.
+            if let Err(e) = self.sender_shutdown.try_send(true) {
+                debug!(
+                    "Nobody to tell that the client for '{}' is stopping: {}",
+                    self.pool.name, e
+                );
+            }
             self.shutting_down = true;
         }
     }
@@ -368,8 +417,21 @@ impl<'a> IsClient<'a> for Client<'a> {
 
     fn handle_set_extranonce(
         &mut self,
-        _conf: &mut server_to_client::SetExtranonce,
+        conf: &mut server_to_client::SetExtranonce,
     ) -> Result<(), Error<'a>> {
+        // These replace what the pool handed out when we subscribed. Every
+        // coinbase from the next job on is built with them, so we have to take
+        // them over - sticking to the old ones would make the coinbases we
+        // report differ from the ones that are being mined.
+        let extranonce1: Vec<u8> = conf.extra_nonce1.clone().into();
+        debug!(
+            "{} handed out a new extranonce1={} with extranonce2_size={}",
+            self.pool.name,
+            utils::encode_hex(&extranonce1),
+            conf.extra_nonce2_size,
+        );
+        self.set_extranonce1(Extranonce::try_from(extranonce1)?);
+        self.set_extranonce2_size(conf.extra_nonce2_size);
         Ok(())
     }
 
@@ -391,8 +453,19 @@ impl<'a> IsClient<'a> for Client<'a> {
             extranonce2_size: self.extranonce2_size,
             time_connected: self.time_connected,
         };
-        if let Err(e) = self.job_sender.try_send(job_update) {
-            error!("Failed to send JobUpdate for {}: {}", self.pool.name, e);
+        match self.job_sender.try_send(job_update) {
+            Ok(()) => {}
+            // Nobody is reading the jobs any more, so there is no point in
+            // staying connected to the pool and reporting this for every job
+            // that comes in.
+            Err(async_channel::TrySendError::Closed(_)) => {
+                error!(
+                    "Nobody is reading the jobs of {} any more: stopping the client",
+                    self.pool.name
+                );
+                self.shutdown();
+            }
+            Err(e) => error!("Failed to send JobUpdate for {}: {}", self.pool.name, e),
         }
         Ok(())
     }
@@ -536,6 +609,9 @@ mod tests {
         r#""version-rolling.mask":"1fffe000","#,
         r#""version-rolling.min-bit-count":"00000005"}}"#
     );
+    /// A pool handing out a new extranonce in the middle of a session.
+    const SET_EXTRANONCE: &str =
+        r#"{"id":null,"method":"mining.set_extranonce","params":["aabbccddee",2]}"#;
 
     /// A client plus the ends of its channels a test holds on to. Dropping an
     /// end would close the channel, so they all have to stay alive.
@@ -675,6 +751,34 @@ mod tests {
         assert_eq!(IsClient::extranonce2_size(&h.client), 4);
     }
 
+    /// A pool can hand out a new extranonce in the middle of a session. Every
+    /// coinbase from the next job on is built with it, so the client has to
+    /// take it over - keeping the old one would make the coinbases it reports
+    /// differ from the ones that are being mined.
+    #[test]
+    fn a_new_extranonce_replaces_the_one_from_the_subscribe() {
+        let mut h = harness();
+        h.client.status = ClientStatus::Configured;
+        h.client
+            .handle_message(message(SUBSCRIBE_RESPONSE))
+            .expect("a subscribe response should be handled");
+
+        h.client
+            .handle_message(message(SET_EXTRANONCE))
+            .expect("a set_extranonce should be handled");
+
+        assert_eq!(encode_hex(h.client.extranonce1.as_ref()), "aabbccddee");
+        assert_eq!(h.client.extranonce2_size, 2);
+
+        // The next job is reported with the new values.
+        h.client
+            .handle_message(message(NOTIFY))
+            .expect("a notify should be handled");
+        let job = h.job_receiver.try_recv().expect("there should be a job");
+        assert_eq!(encode_hex(job.extranonce1.as_ref()), "aabbccddee");
+        assert_eq!(job.extranonce2_size, 2);
+    }
+
     #[test]
     fn a_notify_becomes_a_single_job_update() {
         let mut h = harness();
@@ -712,6 +816,33 @@ mod tests {
         let reported = IsClient::last_notify(&h.client).expect("the last job is reported");
         assert_eq!(reported.job_id, "job1");
         assert_eq!(reported.version, HexU32Be(0x20000000));
+    }
+
+    /// Handing on the jobs is the whole point of the connection, so a client
+    /// whose jobs go nowhere stops rather than reporting the same problem for
+    /// every job that comes in.
+    #[test]
+    fn a_client_whose_jobs_go_nowhere_stops() {
+        let mut h = harness();
+        h.client.status = ClientStatus::Configured;
+        h.client
+            .handle_message(message(SUBSCRIBE_RESPONSE))
+            .expect("a subscribe response should be handled");
+        h.job_receiver.close();
+
+        h.client
+            .handle_message(message(NOTIFY))
+            .expect("the notify itself is fine");
+
+        assert!(h.client.shutting_down);
+        assert!(
+            !h.receiver_shutdown.is_empty(),
+            "the shutdown should have been signalled"
+        );
+        assert!(
+            h.receiver_outgoing.is_closed(),
+            "the outbound send task should be stopped"
+        );
     }
 
     #[test]
@@ -762,6 +893,35 @@ mod tests {
             .handle_message(message(r#"{"id":7,"error":null,"result":true}"#))
             .expect("an authorize response should be handled");
         assert!(h.client.is_authorized(&"user".to_string()));
+    }
+
+    /// Subscribing is only allowed once the client is configured. Being asked
+    /// to do it earlier is a mistake we report, not one we wait out.
+    #[async_std::test]
+    async fn subscribing_before_the_configure_returns() {
+        let Harness {
+            mut client,
+            receiver_outgoing,
+            receiver_shutdown,
+            job_receiver: _job_receiver,
+            sender_incoming: _sender_incoming,
+        } = harness();
+        assert_eq!(client.status, ClientStatus::Init);
+
+        // Run it elsewhere: a client that waits for a status that can not
+        // change would otherwise hang this test instead of failing it.
+        let subscribing = task::spawn(async move {
+            client.send_subscribe().await;
+            client
+        });
+        let client = async_std::future::timeout(Duration::from_secs(2), subscribing)
+            .await
+            .expect("send_subscribe should return instead of waiting for a status change");
+
+        assert_eq!(client.status, ClientStatus::Init);
+        assert_eq!(client.message_id, 0, "nothing was sent");
+        assert!(receiver_outgoing.is_empty());
+        assert!(receiver_shutdown.is_empty());
     }
 
     #[async_std::test]
@@ -882,6 +1042,50 @@ mod tests {
             should_disconnect(TimeDelta::seconds(300), max_lifetime, None, job_timeout),
             None
         );
+    }
+
+    /// The connection to the pool is gone, so the client has to be shut down.
+    /// Another task may well be working with the client at that moment, which
+    /// must not keep the shutdown from happening.
+    #[async_std::test]
+    async fn the_client_is_shut_down_even_while_it_is_busy() {
+        let Harness {
+            client,
+            receiver_outgoing,
+            receiver_shutdown,
+            job_receiver: _job_receiver,
+            sender_incoming: _sender_incoming,
+        } = harness();
+        let client = Arc::new(Mutex::new(client));
+
+        // Somebody else is working with the client right now ...
+        let busy = client.lock().await;
+        let shutting_down = task::spawn({
+            let client = client.clone();
+            async move { Client::shut_down_shared(&client).await }
+        });
+        // ... and hands it over a moment later. Until then the shutdown has to
+        // wait, it can not have happened yet.
+        task::sleep(Duration::from_millis(100)).await;
+        assert!(
+            receiver_shutdown.is_empty(),
+            "the shutdown should wait while somebody else holds the client"
+        );
+        drop(busy);
+
+        async_std::future::timeout(Duration::from_secs(5), shutting_down)
+            .await
+            .expect("the shutdown should go through once the client is free again");
+
+        assert!(
+            !receiver_shutdown.is_empty(),
+            "the shutdown should have been signalled"
+        );
+        assert!(
+            receiver_outgoing.is_closed(),
+            "the outbound send task should be stopped"
+        );
+        assert!(client.lock().await.shutting_down);
     }
 
     #[async_std::test]
