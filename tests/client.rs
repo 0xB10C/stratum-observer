@@ -10,6 +10,7 @@ use std::time::Duration;
 use stratum_observer::client::Client;
 use stratum_observer::types::{JobUpdate, Pool};
 use stratum_observer::utils::encode_hex;
+use sv1_api::json_rpc;
 
 const POOL_USER: &str = "test.worker";
 const POOL_PASSWORD: &str = "a password";
@@ -35,6 +36,16 @@ fn run_client(pool: Pool) -> Receiver<JobUpdate<'static>> {
         Client::run(&pool, job_sender).await;
     });
     job_receiver
+}
+
+/// Waits for the next request the client sends to the pool.
+async fn next_request(server: &FakePool) -> json_rpc::StandardRequest {
+    let line = timeout(SOON, server.requests.recv())
+        .await
+        .expect("the client should send a request before the timeout")
+        .expect("the request channel should still be open");
+    serde_json::from_str(&line)
+        .unwrap_or_else(|e| panic!("the client should send a stratum request: {} - {}", e, line))
 }
 
 /// Waits for the next job the client hands on.
@@ -71,4 +82,38 @@ async fn a_job_from_the_pool_becomes_a_job_update() {
     assert_eq!(coinbase.tag, fake_pool::COINBASE_TAG);
     assert_eq!(coinbase.value_sum, fake_pool::COINBASE_VALUE);
     assert_eq!(coinbase.output_count, fake_pool::COINBASE_OUTPUT_COUNT);
+}
+
+#[async_std::test]
+async fn the_client_configures_subscribes_and_authorizes() {
+    let server = FakePool::start(Behaviour::Stratum(Configure::Answer)).await;
+    // Hold on to the jobs, so the client has somewhere to send them.
+    let _jobs = run_client(pool("Fake Pool", &server.address, Some(15)));
+
+    let configure = next_request(&server).await;
+    assert_eq!(configure.method, "mining.configure");
+
+    let subscribe = next_request(&server).await;
+    assert_eq!(subscribe.method, "mining.subscribe");
+    assert_eq!(
+        subscribe.params,
+        serde_json::json!(["stratum-observer"]),
+        "the client should name itself when subscribing"
+    );
+
+    let authorize = next_request(&server).await;
+    assert_eq!(authorize.method, "mining.authorize");
+    assert_eq!(
+        authorize.params,
+        serde_json::json!([POOL_USER, POOL_PASSWORD]),
+        "the client should authorize with the user and password of the pool"
+    );
+
+    assert!(
+        configure.id < subscribe.id && subscribe.id < authorize.id,
+        "every request should have its own, growing id, got {}, {} and {}",
+        configure.id,
+        subscribe.id,
+        authorize.id
+    );
 }
