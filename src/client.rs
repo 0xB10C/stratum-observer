@@ -55,6 +55,37 @@ pub struct Client<'a> {
 }
 
 impl<'a> Client<'static> {
+    /// Builds a client that talks to a pool through the given channels. [Self::run]
+    /// wires the channels up to a TCP connection; tests can hand the client
+    /// channels of their own and feed stratum messages in without a socket.
+    pub fn new(
+        pool: Pool,
+        job_sender: Sender<JobUpdate<'static>>,
+        receiver_incoming: Receiver<String>,
+        sender_outgoing: Sender<String>,
+        sender_shutdown: Sender<bool>,
+    ) -> Client<'static> {
+        Client {
+            pool,
+            message_id: 0,
+            job_sender,
+            time_last_notify: None,
+            time_connected: Utc::now(),
+            extranonce1: extranonce_from_hex("00000000"),
+            extranonce2_size: 2,
+            version_rolling_mask: None,
+            version_rolling_min_bit: None,
+            status: ClientStatus::Init,
+            last_notify: None,
+            sent_authorize_request: vec![],
+            authorized: vec![],
+            receiver_incoming,
+            sender_outgoing,
+            sender_shutdown,
+            shutting_down: false,
+        }
+    }
+
     pub async fn run(pool: &Pool, job_sender: Sender<JobUpdate<'static>>) {
         // TODO: handle errors
         let socket = pool.endpoint.to_socket_addrs().unwrap().next().unwrap();
@@ -81,25 +112,13 @@ impl<'a> Client<'static> {
         let (sender_outgoing, receiver_outgoing) = bounded(10);
         let (sender_shutdown, receiver_shutdown) = bounded(1);
 
-        let client = Client {
-            pool: pool.clone(),
-            message_id: 0,
+        let client = Client::new(
+            pool.clone(),
             job_sender,
-            time_last_notify: None,
-            time_connected: Utc::now(),
-            extranonce1: extranonce_from_hex("00000000"),
-            extranonce2_size: 2,
-            version_rolling_mask: None,
-            version_rolling_min_bit: None,
-            status: ClientStatus::Init,
-            last_notify: None,
-            sent_authorize_request: vec![],
-            authorized: vec![],
             receiver_incoming,
             sender_outgoing,
             sender_shutdown,
-            shutting_down: false,
-        };
+        );
 
         let client = Arc::new(Mutex::new(client));
 
