@@ -291,3 +291,26 @@ async fn test_a_job_sent_while_nobody_is_connected_arrives_once() {
         messages
     );
 }
+
+#[async_std::test]
+async fn test_two_clients_both_get_a_new_job() {
+    let (addr, sender) = start_server();
+    let pool = unique_name("pool");
+    let warmup = unique_name("warmup");
+
+    sender.send(real_block_job(&warmup)).await.unwrap();
+    wait_until_known(addr, &warmup).await;
+    let first = connect_subscribed(addr).await;
+    let second = connect_subscribed(addr).await;
+
+    sender.send(real_block_job(&pool)).await.unwrap();
+
+    assert_eq!(
+        first.next_message().await["pool_name"],
+        Value::from(pool.as_str())
+    );
+    assert_eq!(
+        second.next_message().await["pool_name"],
+        Value::from(pool.as_str())
+    );
+}
