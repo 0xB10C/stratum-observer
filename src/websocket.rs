@@ -10,16 +10,27 @@ use std::collections::BTreeMap;
 use std::net::TcpListener;
 use tungstenite::accept;
 
+/// Binds a websocket server to the given address and sends all jobs it
+/// receives to the connected websocket clients.
 pub async fn websocket_sender_task(receiver: Receiver<JobUpdate<'static>>, ws_addr: &str) {
     info!("Starting websocket server on {}", ws_addr);
-    let server = match TcpListener::bind(ws_addr) {
-        Ok(s) => s,
+    let listener = match TcpListener::bind(ws_addr) {
+        Ok(l) => l,
         Err(e) => {
             error!("Could not start websocket server on {}: {}", ws_addr, e);
             return;
         }
     };
+    websocket_sender_task_with_listener(receiver, listener).await
+}
 
+/// Sends all jobs it receives to the clients connecting to the already bound
+/// listener. Tests use this to listen on a port picked by the operating
+/// system.
+pub async fn websocket_sender_task_with_listener(
+    receiver: Receiver<JobUpdate<'static>>,
+    listener: TcpListener,
+) {
     // a broadcast channel is used to fan-out the jobs to all websocket
     // subscribers. One 'inactive' receiver is just used for cloning new
     // broadcast receivers. The sender overflows to make sure we allways
@@ -52,7 +63,7 @@ pub async fn websocket_sender_task(receiver: Receiver<JobUpdate<'static>>, ws_ad
         }
     });
 
-    for stream in server.incoming() {
+    for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
                 let mut r = inactive_broadcast_receiver.clone().activate();
