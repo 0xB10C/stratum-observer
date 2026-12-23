@@ -218,3 +218,15 @@ pub fn notify() -> String {
         HEADER_TIME,
     )
 }
+
+/// An address on the loopback interface that nothing listens on: a port is
+/// taken and given up again right away.
+pub async fn closed_address() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("we should be able to take a loopback port");
+    listener
+        .local_addr()
+        .expect("the listener should have an address")
+        .to_string()
+}

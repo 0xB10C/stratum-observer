@@ -4,8 +4,11 @@ mod fake_pool;
 
 use async_channel::{unbounded, Receiver};
 use async_std::future::timeout;
+use async_std::net::TcpListener;
 use async_std::task;
 use fake_pool::{Behaviour, Configure, FakePool};
+use std::future::{poll_fn, Future};
+use std::task::Poll;
 use std::time::Duration;
 use stratum_observer::client::Client;
 use stratum_observer::types::{JobUpdate, Pool};
@@ -157,4 +160,69 @@ async fn the_client_hangs_up_once_the_connection_is_too_old() {
         .await
         .expect("the pool should see the connection go away")
         .expect("the channel should still be open");
+}
+
+/// How a client run against a port that refuses the first connection ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Retry {
+    /// The client returned instead of trying again.
+    GaveUp,
+    /// The client connected again once the port was listening.
+    CameBack,
+    /// Another socket took the port before the test could listen on it.
+    PortTaken,
+}
+
+/// Runs a client against a port nothing listens on, starts listening on the
+/// port once the client's first attempt was refused, and waits for the client
+/// to come back.
+async fn refuse_then_listen() -> Retry {
+    let address = fake_pool::closed_address().await;
+    let pool = pool("Closed Port", &address, None);
+    let (job_sender, _jobs) = unbounded();
+
+    let mut client = Box::pin(Client::run(&pool, job_sender));
+    let mut pool_side = Box::pin(async {
+        task::sleep(Duration::from_millis(200)).await;
+        let listener = match TcpListener::bind(&address).await {
+            Ok(listener) => listener,
+            Err(_) => return Retry::PortTaken,
+        };
+        timeout(SOON, listener.accept())
+            .await
+            .expect("the client should try the pool again before the timeout")
+            .expect("the fake pool should be able to accept the connection");
+        Retry::CameBack
+    });
+
+    // The client is polled first. Its first poll makes the connect call, so
+    // the first attempt is over before the pool side starts listening.
+    poll_fn(|cx| {
+        if client.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Retry::GaveUp);
+        }
+        pool_side.as_mut().poll(cx)
+    })
+    .await
+}
+
+#[async_std::test]
+async fn the_client_keeps_trying_a_pool_that_refuses_the_connection() {
+    // The port is free while the client's first attempt is refused, so another
+    // socket may take it before the test listens on it. Then the test starts
+    // over on another port.
+    for _ in 0..10 {
+        match refuse_then_listen().await {
+            Retry::PortTaken => continue,
+            outcome => {
+                assert_eq!(
+                    outcome,
+                    Retry::CameBack,
+                    "the client should keep trying to reach the pool instead of returning"
+                );
+                return;
+            }
+        }
+    }
+    panic!("another socket took the port every time the test tried");
 }
